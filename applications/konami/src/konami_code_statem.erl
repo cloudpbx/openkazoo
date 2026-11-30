@@ -734,6 +734,12 @@ handle_channel_bridge(#state{call_id=CallId
                };
 handle_channel_bridge(#state{call_id=CallId
                             ,listen_on='b'
+                            ,other_leg='undefined'
+                            }, CallId, _OtherLeg) ->
+    lager:debug("a-leg ~s bridged to another endpoint, ours never answered...done here", [CallId]),
+    exit('normal');
+handle_channel_bridge(#state{call_id=CallId
+                            ,listen_on='b'
                             }=State, CallId, _OtherLeg) ->
     lager:debug("joy, 'b' is bridged to ~s. Removing binding to a-leg", [CallId]),
     konami_event_listener:watch_recordings_only(CallId),
