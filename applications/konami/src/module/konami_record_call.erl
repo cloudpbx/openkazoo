@@ -19,8 +19,6 @@
 
 -include("konami.hrl").
 
-%% FreeSWITCH stops every recording on the leg when the stop names this instead of a file.
--define(STOP_ALL, <<"all">>).
 -define(STOP_WAIT_MS, 2 * ?MILLISECONDS_IN_SECOND).
 %% Each on-demand press is a channel variable of its own (Record-On-Demand-<ms> = start | stop), so
 %% the leg's CDR lists every press and none has to be read back to append another.
@@ -78,7 +76,7 @@ handle_recording(_Data, Call, <<"stop">>) ->
     Legs = legs(Call),
     Known = running(Call) =/= [] orelse live_recorders(Call) =/= [],
     _ = Known orelse listen_for_stops(Legs),
-    stop_all(Legs, Call),
+    stop_each(Legs, Call),
     Call1 = track(Call, []),
     case Known orelse stopped_any(Legs) of
         'true' ->
@@ -122,23 +120,29 @@ wait_for_stop(Legs, Timeout) ->
     end.
 
 %% Every recording running on the call's legs, whoever started it (the account's or the endpoint's
-%% auto-recording, or konami): a firm's settings record each leg, so one stop has to end them all.
+%% auto-recording, or konami): konami sees each one start on either leg, so one stop can end them all.
 -spec running(kapps_call:call()) -> [{kz_term:ne_binary(), kz_term:ne_binary()}].
 running(Call) ->
     kapps_call:kvs_fetch(?CALL_RECORDINGS_KEY, [], Call).
 
-%% By leg, not by name: an auto-recording can start before konami binds to that leg (on an inbound
-%% call it starts on answer, as the leg is bridged), so konami may never have seen it. Each recording
-%% stopped this way is still stored.
--spec stop_all(kz_term:ne_binaries(), kapps_call:call()) -> 'ok'.
-stop_all(CallIds, Call) ->
-    lists:foreach(fun(CallId) ->
-                          lager:debug("stopping every recording on ~s", [CallId]),
-                          kapps_call_command:stop_record_call([{<<"Media-Name">>, ?STOP_ALL}]
+%% Each recording konami knows of, by name, on its own leg. A leg where it knows of none gets a stop
+%% that names no recording, which ends that leg's latest one.
+-spec stop_each(kz_term:ne_binaries(), kapps_call:call()) -> 'ok'.
+stop_each(Legs, Call) ->
+    Running = running(Call),
+    lists:foreach(fun({CallId, Path}) ->
+                          lager:debug("stopping recording ~s on ~s", [Path, CallId]),
+                          kapps_call_command:stop_record_call([{<<"Media-Name">>, Path}]
                                                              ,kapps_call:set_call_id(CallId, Call)
                                                              )
                   end
-                 ,CallIds
+                 ,Running
+                 ),
+    lists:foreach(fun(CallId) ->
+                          lager:debug("stopping the latest recording on ~s, none known there", [CallId]),
+                          kapps_call_command:stop_record_call([], kapps_call:set_call_id(CallId, Call))
+                  end
+                 ,[CallId || CallId <- Legs, not lists:keymember(CallId, 1, Running)]
                  ).
 
 %% A recorder exits once its recording is stored, whoever stopped it: konami, its time
