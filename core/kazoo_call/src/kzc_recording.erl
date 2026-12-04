@@ -78,6 +78,8 @@
                ,account_id                :: kz_term:api_ne_binary()
                ,event = 'undefined'       :: kz_call_event:doc() | 'undefined'
                ,origin                    :: kz_term:api_ne_binary()
+               ,other_leg                 :: kz_term:api_ne_binary()
+               ,followed_legs = []        :: kz_term:ne_binaries()
                }).
 -type state() :: #state{}.
 
@@ -146,6 +148,7 @@ handle_call_event(JObj, Props) ->
         {<<"call_event">>, <<"CHANNEL_TRANSFEROR">>} ->
             gen_listener:add_binding(Pid, ?CALL_BINDING(kz_call_event:other_leg_call_id(JObj)));
         {<<"call_event">>, <<"CHANNEL_BRIDGE">>} ->
+            gen_listener:cast(Pid, {'bridged', kz_call_event:call_id(JObj), kz_call_event:other_leg_call_id(JObj)}),
             gen_listener:cast(Pid, 'maybe_start_recording_on_bridge');
         {<<"call_event">>, <<"CHANNEL_ANSWER">>} ->
             gen_listener:cast(Pid, 'maybe_start_recording_on_answer');
@@ -158,7 +161,7 @@ handle_call_event(JObj, Props) ->
             FreeSWITCHNode = kz_call_event:switch_nodename(JObj),
             gen_listener:cast(Pid, {'record_stop', Media, FreeSWITCHNode, JObj});
         {<<"call_event">>, <<"CHANNEL_DESTROY">>} ->
-            gen_listener:cast(Pid, 'channel_destroyed');
+            gen_listener:cast(Pid, {'channel_destroyed', kz_call_event:call_id(JObj), kz_call_event:other_leg_call_id(JObj)});
         {<<"call_event">>, <<"channel_status_resp">>} ->
             handle_channel_status_resp(JObj, Pid);
         {_Cat, _Evt} -> 'ok'
@@ -220,6 +223,8 @@ initialize_state(Call, Data) ->
           ,verb = Verb
           ,account_id = AccountId
           ,origin = Origin
+          ,other_leg = kapps_call:other_leg_call_id(Call)
+          ,followed_legs = [CallId]
           }.
 
 %%------------------------------------------------------------------------------
@@ -265,6 +270,32 @@ handle_cast('stop_recording', #state{media={_, MediaName}
 handle_cast('stop_recording', #state{is_recording='false'}=State) ->
     lager:debug("received stop recording and we're not recording, exiting"),
     {'stop', 'normal', State};
+
+handle_cast({'bridged', CallId, OtherLeg}, #state{call=Call}=State) ->
+    case kapps_call:call_id(Call) =:= CallId
+        andalso not kz_term:is_empty(OtherLeg)
+    of
+        'true' -> {'noreply', State#state{other_leg=OtherLeg}};
+        'false' -> {'noreply', State}
+    end;
+
+handle_cast({'channel_destroyed', _CallId, OtherLeg}, #state{is_recording='true'
+                                                           ,stop_received='false'
+                                                           ,other_leg=LastOtherLeg
+                                                           ,followed_legs=Followed
+                                                           }=State) ->
+    Leg = case kz_term:is_empty(OtherLeg) of
+              'true' -> LastOtherLeg;
+              'false' -> OtherLeg
+          end,
+    case kz_term:is_empty(Leg)
+        orelse lists:member(Leg, Followed)
+    of
+        'true' -> handle_cast('channel_destroyed', State);
+        'false' -> {'noreply', follow_leg(Leg, State)}
+    end;
+handle_cast({'channel_destroyed', _CallId, _OtherLeg}, State) ->
+    handle_cast('channel_destroyed', State);
 
 handle_cast('channel_destroyed', #state{is_recording='true'
                                        ,stop_received='false'
@@ -745,6 +776,19 @@ start_recording_stop_timer() ->
                       ,self()
                       ,?RECORDING_STOP_TIMER_EXPIRED
                       ).
+
+-spec follow_leg(kz_term:ne_binary(), state()) -> state().
+follow_leg(Leg, #state{followed_legs=Followed
+                      ,time_limit=TimeLimit
+                      ,timer_ref=TRef
+                      }=State) ->
+    lager:info("channel was destroyed, following the recording to ~s", [Leg]),
+    gen_listener:add_binding(self(), ?CALL_BINDING(Leg)),
+    maybe_stop_timer(TRef),
+    State#state{followed_legs=[Leg | Followed]
+               ,other_leg='undefined'
+               ,timer_ref=start_recording_timer(TimeLimit)
+               }.
 
 -spec handle_channel_status_resp(kz_json:object(), pid()) -> 'ok'.
 handle_channel_status_resp(JObj, Pid) ->
