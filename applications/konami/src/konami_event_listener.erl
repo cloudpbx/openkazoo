@@ -76,6 +76,7 @@
                              ,<<"CHANNEL_REPLACED">>
                              ,<<"CHANNEL_TRANSFEREE">>
                              ,<<"DTMF">>
+                             ,<<"LEG_CREATED">>
                              ,<<"RECORD_START">>
                              ,<<"RECORD_STOP">>
                              ]).
