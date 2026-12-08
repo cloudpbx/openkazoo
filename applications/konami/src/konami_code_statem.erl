@@ -158,14 +158,15 @@ init({Call, JObj}) ->
     }.
 
 %% A phone that can't play the recording notice itself (a deskphone) has `announce_on_answer` in its
-%% metaflows: the first recording on its own leg is announced to both people, once. A start konami
-%% runs (a keypad press or the record API) announces itself and tells the statem first.
+%% metaflows: the first recording on its own leg is announced to both people, once per call. Whoever
+%% announces (this statem, another phone's on the call, or a start konami runs) tells the call's
+%% statems first.
 -spec maybe_announce_recording(state(), kz_term:ne_binary(), kz_json:object()) -> state().
 maybe_announce_recording(#state{call=Call}=State, CallId, Evt) ->
     case is_own_leg(State, CallId, kz_call_event:authorizing_id(Evt)) of
         'true' ->
             lager:debug("recording started on this phone's leg ~s, announcing it", [CallId]),
-            konami_record_call:announce(<<"recording-start">>, Call),
+            konami_record_call:announce_start(Call),
             State#state{announced='true'};
         'false' ->
             lager:debug("recording started on ~s, not this phone's leg", [CallId]),
@@ -177,7 +178,11 @@ is_own_leg(#state{listen_on='a', call_id=CallId}, CallId, _AuthorizingId) -> 'tr
 is_own_leg(#state{listen_on='b', other_leg=OtherLeg}, OtherLeg, _AuthorizingId) -> 'true';
 is_own_leg(#state{listen_on='b', other_leg='undefined', b_endpoint_id=EndpointId}, _CallId, EndpointId)
   when is_binary(EndpointId) -> 'true';
-is_own_leg(#state{listen_on='ab'}, _CallId, _AuthorizingId) -> 'true';
+is_own_leg(#state{listen_on='ab', b_endpoint_id='undefined', call_id=CallId}, CallId, _AuthorizingId) -> 'true';
+is_own_leg(#state{listen_on='ab', other_leg=OtherLeg, b_endpoint_id=EndpointId}, OtherLeg, _AuthorizingId)
+  when is_binary(EndpointId) -> 'true';
+is_own_leg(#state{listen_on='ab', other_leg='undefined', b_endpoint_id=EndpointId}, _CallId, EndpointId)
+  when is_binary(EndpointId) -> 'true';
 is_own_leg(_State, _CallId, _AuthorizingId) -> 'false'.
 
 -spec recording_announced(pid()) -> 'ok'.
