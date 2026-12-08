@@ -13,6 +13,7 @@
 -export([start/2
         ,event/4
         ,transfer_to/2
+        ,recording_announced/1
         ]).
 
 %% gen_statem callbacks
@@ -32,9 +33,6 @@
 -include("konami.hrl").
 
 -type listen_on() :: 'a' | 'b' | 'ab'.
-
-%% The automatic recording starts as the call is answered; one starting later is someone's `*7`.
--define(ANNOUNCE_ON_ANSWER_WINDOW_MS, 10 * ?MILLISECONDS_IN_SECOND).
 
 -record(state, {numbers :: kz_term:api_object()
                ,patterns :: kz_term:api_object()
@@ -60,7 +58,6 @@
                ,successor :: pid() | 'undefined'
 
                ,announce_on_answer = 'false' :: boolean()
-               ,answered_at :: integer() | 'undefined'
                ,announced = 'false' :: boolean()
                }).
 -type recording_ref() :: {kz_term:ne_binary(), pid()}.
@@ -161,24 +158,31 @@ init({Call, JObj}) ->
     }.
 
 %% A phone that can't play the recording notice itself (a deskphone) has `announce_on_answer` in its
-%% metaflows: when the call's automatic recording starts as it's answered, the notice plays to both
-%% people, once. A recording that starts later is someone's `*7`, which announces itself.
--spec maybe_announce_auto_recording(state()) -> state().
-maybe_announce_auto_recording(#state{answered_at=AnsweredAt, call=Call}=State) ->
-    case AnsweredAt =:= 'undefined'
-        orelse erlang:monotonic_time('millisecond') - AnsweredAt =< ?ANNOUNCE_ON_ANSWER_WINDOW_MS
-    of
+%% metaflows: the first recording on its own leg is announced to both people, once. A start konami
+%% runs (a keypad press or the record API) announces itself and tells the statem first.
+-spec maybe_announce_recording(state(), kz_term:ne_binary(), kz_json:object()) -> state().
+maybe_announce_recording(#state{call=Call}=State, CallId, Evt) ->
+    case is_own_leg(State, CallId, kz_call_event:authorizing_id(Evt)) of
         'true' ->
-            lager:debug("automatic recording started as the call was answered, announcing it"),
-            konami_record_call:announce(<<"recording-start">>, Call);
+            lager:debug("recording started on this phone's leg ~s, announcing it", [CallId]),
+            konami_record_call:announce(<<"recording-start">>, Call),
+            State#state{announced='true'};
         'false' ->
-            lager:debug("first recording started after the call was answered, not announcing it")
-    end,
-    State#state{announced='true'}.
+            lager:debug("recording started on ~s, not this phone's leg", [CallId]),
+            State
+    end.
 
--spec first_defined(integer() | 'undefined', integer()) -> integer().
-first_defined('undefined', Value) -> Value;
-first_defined(Value, _) -> Value.
+-spec is_own_leg(state(), kz_term:ne_binary(), kz_term:api_binary()) -> boolean().
+is_own_leg(#state{listen_on='a', call_id=CallId}, CallId, _AuthorizingId) -> 'true';
+is_own_leg(#state{listen_on='b', other_leg=OtherLeg}, OtherLeg, _AuthorizingId) -> 'true';
+is_own_leg(#state{listen_on='b', other_leg='undefined', b_endpoint_id=EndpointId}, _CallId, EndpointId)
+  when is_binary(EndpointId) -> 'true';
+is_own_leg(#state{listen_on='ab'}, _CallId, _AuthorizingId) -> 'true';
+is_own_leg(_State, _CallId, _AuthorizingId) -> 'false'.
+
+-spec recording_announced(pid()) -> 'ok'.
+recording_announced(FSM) ->
+    gen_statem:cast(FSM, 'recording_announced').
 
 -spec callback_mode() -> 'state_functions'.
 callback_mode() ->
@@ -288,17 +292,18 @@ handle_event({'recordings', Metaflow, Added, Removed}, StateName, #state{call=Ca
                                          }};
 handle_event({'hand_over', Newer, ControlQueue, StartedAt, CallId, ListenOn}, _StateName, State) ->
     maybe_hand_over(Newer, ControlQueue, StartedAt, CallId, ListenOn, State);
+handle_event('recording_announced', StateName, State) ->
+    {'next_state', StateName, State#state{announced='true'}};
 handle_event(?EVENT(_CallId, <<"CHANNEL_ANSWER">>, Evt)
             ,StateName
-            ,#state{answered_at=AnsweredAt}=State
+            ,State
             ) ->
-    State1 = State#state{answered_at=first_defined(AnsweredAt, erlang:monotonic_time('millisecond'))},
-    {'next_state', StateName, handle_channel_answer(State1, kz_call_event:call_id(Evt), Evt)};
-handle_event(?EVENT(_CallId, <<"RECORD_START">>, _Evt)
+    {'next_state', StateName, handle_channel_answer(State, kz_call_event:call_id(Evt), Evt)};
+handle_event(?EVENT(CallId, <<"RECORD_START">>, Evt)
             ,StateName
             ,#state{announce_on_answer='true', announced='false'}=State
             ) ->
-    {'next_state', StateName, maybe_announce_auto_recording(State)};
+    {'next_state', StateName, maybe_announce_recording(State, CallId, Evt)};
 handle_event(?EVENT(CallId, <<"CHANNEL_BRIDGE">>, Evt)
             ,StateName
             ,#state{call_id=CallId}=State
@@ -390,6 +395,8 @@ maybe_hand_over(Newer, <<_/binary>> = ControlQueue, StartedAt, CallId, ListenOn
         _Moved ->
             lager:debug("leg ~s moved to a newer statem, handing over", [CallId]),
             gen_statem:cast(Newer, {'recordings', 'undefined', recordings(Call), []}),
+            _ = State#state.announced
+                andalso recording_announced(Newer),
             finish_hand_over(disarm_state(State#state{successor=Newer}))
     end;
 maybe_hand_over(_Newer, _ControlQueue, _StartedAt, _CallId, _ListenOn, _State) ->

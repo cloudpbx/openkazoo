@@ -67,7 +67,7 @@ on_demand_recording(Data, Call, <<"start">>) ->
     case not_recording(Call) of
         'true' -> handle_recording(Data, Call, <<"start">>);
         'false' ->
-            announce(<<"recording-start">>, Call),
+            announce_start(Call),
             Call
     end;
 on_demand_recording(_Data, Call, <<"stop">>) ->
@@ -108,7 +108,7 @@ handle_recording(Data, Call, <<"start">>) ->
             Call;
         'true' ->
             lager:debug("starting recording, see you on the other side"),
-            announce(<<"recording-start">>, Call),
+            announce_start(Call),
             kapps_call:start_recording(Data, track(Call, []))
     end;
 handle_recording(_Data, Call, <<"stop">>) ->
@@ -203,6 +203,14 @@ is_live(Pid) ->
 -spec track(kapps_call:call(), [{kz_term:ne_binary(), pid()}]) -> kapps_call:call().
 track(Call, Recorders) ->
     kapps_call:set_recordings(queue:from_list(Recorders), Call).
+
+%% The call's statems are told first, so a phone that announces its own recordings doesn't
+%% announce this one again when it starts.
+-spec announce_start(kapps_call:call()) -> 'ok'.
+announce_start(Call) ->
+    FSMs = lists:usort(lists:flatmap(fun konami_event_listener:fsms_for_callid/1, legs(Call))),
+    lists:foreach(fun konami_code_statem:recording_announced/1, FSMs),
+    announce(<<"recording-start">>, Call).
 
 %% `Leg: "Both"' reaches both parties in one command when ecallmgr's
 %% `is_bridged/1' is true at the moment the command runs (the common
