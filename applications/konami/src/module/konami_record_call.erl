@@ -20,6 +20,10 @@
         ,number_builder/1
         ]).
 
+-ifdef(TEST).
+-export([media_name/1]).
+-endif.
+
 -include("konami.hrl").
 
 -define(STOP_WAIT_MS, 2 * ?MILLISECONDS_IN_SECOND).
@@ -171,7 +175,7 @@ stop_each(Legs, Call) ->
     Running = running(Call),
     lists:foreach(fun({CallId, Path}) ->
                           lager:debug("stopping recording ~s on ~s", [Path, CallId]),
-                          kapps_call_command:stop_record_call([{<<"Media-Name">>, Path}]
+                          kapps_call_command:stop_record_call([{<<"Media-Name">>, media_name(Path)}]
                                                              ,kapps_call:set_call_id(CallId, Call)
                                                              )
                   end
@@ -183,6 +187,20 @@ stop_each(Legs, Call) ->
                   end
                  ,[CallId || CallId <- Legs, not lists:keymember(CallId, 1, Running)]
                  ).
+
+%% A recording's path has its file name encoded, and ecallmgr encodes the name a stop gives it, so
+%% the stop names the path with the file name decoded.
+-spec media_name(kz_term:ne_binary()) -> kz_term:ne_binary().
+media_name(Path) ->
+    Ext = filename:extension(Path),
+    filename:join(filename:dirname(Path), <<(decode(filename:basename(Path, Ext)))/binary, Ext/binary>>).
+
+-spec decode(binary()) -> binary().
+decode(<<$%, Hi, Lo, Rest/binary>>) ->
+    <<(list_to_integer([Hi, Lo], 16)), (decode(Rest))/binary>>;
+decode(<<$+, Rest/binary>>) -> <<$\s, (decode(Rest))/binary>>;
+decode(<<C, Rest/binary>>) -> <<C, (decode(Rest))/binary>>;
+decode(<<>>) -> <<>>.
 
 %% A recorder exits once its recording is stored, whoever stopped it: konami, its time
 %% limit, or another party. Stop drops the one it stops, so only the rest are checked here.
