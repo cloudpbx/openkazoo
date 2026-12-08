@@ -40,6 +40,10 @@
         ,code_change/3
         ]).
 
+-ifdef(TEST).
+-export([leg_to_follow/3]).
+-endif.
+
 -include_lib("kazoo_stdlib/include/kz_types.hrl").
 
 -define(SERVER, ?MODULE).
@@ -280,19 +284,13 @@ handle_cast({'bridged', CallId, OtherLeg}, #state{call=Call}=State) ->
     end;
 
 handle_cast({'channel_destroyed', _CallId, OtherLeg}, #state{is_recording='true'
-                                                           ,stop_received='false'
-                                                           ,other_leg=LastOtherLeg
-                                                           ,followed_legs=Followed
-                                                           }=State) ->
-    Leg = case kz_term:is_empty(OtherLeg) of
-              'true' -> LastOtherLeg;
-              'false' -> OtherLeg
-          end,
-    case kz_term:is_empty(Leg)
-        orelse lists:member(Leg, Followed)
-    of
-        'true' -> handle_cast('channel_destroyed', State);
-        'false' -> {'noreply', follow_leg(Leg, State)}
+                                                            ,stop_received='false'
+                                                            ,other_leg=LastOtherLeg
+                                                            ,followed_legs=Followed
+                                                            }=State) ->
+    case leg_to_follow(OtherLeg, LastOtherLeg, Followed) of
+        'undefined' -> handle_cast('channel_destroyed', State);
+        Leg -> {'noreply', follow_leg(Leg, State)}
     end;
 handle_cast({'channel_destroyed', _CallId, _OtherLeg}, State) ->
     handle_cast('channel_destroyed', State);
@@ -776,6 +774,24 @@ start_recording_stop_timer() ->
                       ,self()
                       ,?RECORDING_STOP_TIMER_EXPIRED
                       ).
+
+%% The leg a recording moves to when its own leg goes away: the destroyed leg's other leg, else
+%% the leg it was last bridged to. A leg already followed isn't followed again.
+-spec leg_to_follow(kz_term:api_binary(), kz_term:api_binary(), kz_term:ne_binaries()) ->
+          kz_term:api_ne_binary().
+leg_to_follow(<<_, _/binary>> = OtherLeg, _LastOtherLeg, Followed) ->
+    unless_followed(OtherLeg, Followed);
+leg_to_follow(_OtherLeg, <<_, _/binary>> = LastOtherLeg, Followed) ->
+    unless_followed(LastOtherLeg, Followed);
+leg_to_follow(_OtherLeg, _LastOtherLeg, _Followed) ->
+    'undefined'.
+
+-spec unless_followed(kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:api_ne_binary().
+unless_followed(Leg, Followed) ->
+    case lists:member(Leg, Followed) of
+        'true' -> 'undefined';
+        'false' -> Leg
+    end.
 
 -spec follow_leg(kz_term:ne_binary(), state()) -> state().
 follow_leg(Leg, #state{followed_legs=Followed
