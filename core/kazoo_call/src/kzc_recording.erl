@@ -275,8 +275,8 @@ handle_cast('stop_recording', #state{is_recording='false'}=State) ->
     lager:debug("received stop recording and we're not recording, exiting"),
     {'stop', 'normal', State};
 
-handle_cast({'bridged', CallId, OtherLeg}, #state{call=Call}=State) ->
-    case kapps_call:call_id(Call) =:= CallId
+handle_cast({'bridged', CallId, OtherLeg}, #state{followed_legs=[Leg | _]}=State) ->
+    case Leg =:= CallId
         andalso not kz_term:is_empty(OtherLeg)
     of
         'true' -> {'noreply', State#state{other_leg=OtherLeg}};
@@ -285,10 +285,15 @@ handle_cast({'bridged', CallId, OtherLeg}, #state{call=Call}=State) ->
 
 handle_cast({'channel_destroyed', _CallId, OtherLeg}, #state{is_recording='true'
                                                             ,stop_received='false'
+                                                            ,call=Call
                                                             ,other_leg=LastOtherLeg
                                                             ,followed_legs=Followed
                                                             }=State) ->
-    case leg_to_follow(OtherLeg, LastOtherLeg, Followed) of
+    FollowTransfer = kz_term:is_true(kapps_call:kvs_fetch('recording_follow_transfer', 'true', Call)),
+    case FollowTransfer
+        andalso leg_to_follow(OtherLeg, LastOtherLeg, Followed)
+    of
+        'false' -> handle_cast('channel_destroyed', State);
         'undefined' -> handle_cast('channel_destroyed', State);
         Leg -> {'noreply', follow_leg(Leg, State)}
     end;
@@ -433,9 +438,12 @@ handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{record_on_answer='
     lager:debug("started the recording"),
     {'noreply', State};
 
-handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{is_recording='true', call=Call}=State) ->
+handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{is_recording='true'
+                                                             ,call=Call
+                                                             ,followed_legs=[Leg | _]
+                                                             }=State) ->
     lager:notice("appears an AMQP reconnect occured, checking on the channel"),
-    _ = kapps_call_command:channel_status(Call),
+    _ = kapps_call_command:channel_status(Leg, kapps_call:controller_queue(Call)),
     {'noreply', State};
 
 handle_cast(_Msg, State) ->
@@ -793,17 +801,14 @@ unless_followed(Leg, Followed) ->
         'false' -> Leg
     end.
 
+%% The recording's time limit keeps running from its start: FreeSWITCH ends the recording at that
+%% limit on whichever leg it's on, and its RECORD_STOP arrives on the followed leg.
 -spec follow_leg(kz_term:ne_binary(), state()) -> state().
-follow_leg(Leg, #state{followed_legs=Followed
-                      ,time_limit=TimeLimit
-                      ,timer_ref=TRef
-                      }=State) ->
+follow_leg(Leg, #state{followed_legs=Followed}=State) ->
     lager:info("channel was destroyed, following the recording to ~s", [Leg]),
     gen_listener:add_binding(self(), ?CALL_BINDING(Leg)),
-    maybe_stop_timer(TRef),
     State#state{followed_legs=[Leg | Followed]
                ,other_leg='undefined'
-               ,timer_ref=start_recording_timer(TimeLimit)
                }.
 
 -spec handle_channel_status_resp(kz_json:object(), pid()) -> 'ok'.
@@ -811,8 +816,8 @@ handle_channel_status_resp(JObj, Pid) ->
     case kz_json:get_ne_binary_value(<<"Status">>, JObj) of
         <<"active">> -> lager:info("channel is still active");
         _Status ->
-            lager:info("channel is ~s, considering it down"),
-            gen_listener:cast(Pid, 'channel_destroyed')
+            lager:info("channel is ~s, considering it down", [_Status]),
+            gen_listener:cast(Pid, {'channel_destroyed', kz_json:get_ne_binary_value(<<"Call-ID">>, JObj), 'undefined'})
     end.
 
 -spec maybe_stop_timer(kz_term:api_reference()) -> 'ok'.
