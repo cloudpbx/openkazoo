@@ -6,7 +6,7 @@
 %%%   ,"time_limit":600 // in seconds, how long to record the call
 %%%   ,"format":["mp3","wav"] // what format to store the recording in
 %%%   ,"url":"http://server.com/path/to/dump/file" // what URL to PUT the file to
-%%%   ,"on_demand":true // announce and mark the press; Kazoo's recording is left alone, unless nothing is recording on a start
+%%%   ,"on_demand":true // announce and mark the press; Kazoo's recording is left alone, except one this started
 %%%   ,"mark":true // start or stop as usual, and also mark the press
 %%% }
 %%%
@@ -55,19 +55,38 @@ handle(Data, Call, Action) when Action =:= <<"start">>; Action =:= <<"stop">> ->
 %% recording, so nothing is stopped (a colleague's recording on the other leg keeps running). The
 %% press is announced and marked on the person's own leg; processing keeps only what lies between
 %% their starts and stops. A start on a call nothing records (a phone that doesn't auto-record)
-%% starts a recording too.
+%% starts a recording, and a later stop ends that recording, leaving any other running.
 -spec on_demand(kz_json:object(), kapps_call:call(), kz_term:ne_binary()) -> kapps_call:call().
 on_demand(Data, Call, Action) ->
     Leg = press_leg(Data, Call),
     lager:debug("on-demand ~s on ~s", [Action, Leg]),
     mark_press(Leg, Action, Call),
-    case Action =:= <<"start">> andalso not_recording(Call) of
-        'true' ->
-            handle_recording(Data, Call, Action);
+    on_demand_recording(Data, Call, Action).
+
+-spec on_demand_recording(kz_json:object(), kapps_call:call(), kz_term:ne_binary()) -> kapps_call:call().
+on_demand_recording(Data, Call, <<"start">>) ->
+    case not_recording(Call) of
+        'true' -> handle_recording(Data, Call, <<"start">>);
         'false' ->
-            announce(<<"recording-", Action/binary>>, Call),
+            announce(<<"recording-start">>, Call),
             Call
-    end.
+    end;
+on_demand_recording(_Data, Call, <<"stop">>) ->
+    case live_recorders(Call) of
+        [] -> 'ok';
+        Started -> stop_started(Started, Call)
+    end,
+    announce(<<"recording-stop">>, Call),
+    track(Call, []).
+
+-spec stop_started([{kz_term:ne_binary(), pid()}], kapps_call:call()) -> 'ok'.
+stop_started(Recorders, Call) ->
+    lists:foreach(fun({MediaName, _Pid}) ->
+                          lager:debug("stopping the on-demand recording ~s", [MediaName]),
+                          kapps_call_command:stop_record_call([{<<"Media-Name">>, MediaName}], Call)
+                  end
+                 ,Recorders
+                 ).
 
 -spec press_leg(kz_json:object(), kapps_call:call()) -> kz_term:ne_binary().
 press_leg(Data, Call) ->
