@@ -72,11 +72,12 @@ on_demand_recording(Data, Call, <<"start">>) ->
             Call
     end;
 on_demand_recording(_Data, Call, <<"stop">>) ->
-    case live_recorders(Call) of
-        [] -> 'ok';
-        Started -> stop_started(Started, Call)
+    Started = live_recorders(Call),
+    stop_started(Started, Call),
+    case Started =/= [] orelse running(Call) =/= [] of
+        'true' -> announce(<<"recording-stop">>, Call);
+        'false' -> lager:debug("nothing was recording, on-demand stop without an announcement")
     end,
-    announce(<<"recording-stop">>, Call),
     track(Call, []).
 
 -spec stop_started([{kz_term:ne_binary(), pid()}], kapps_call:call()) -> 'ok'.
