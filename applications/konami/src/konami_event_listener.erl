@@ -21,6 +21,7 @@
 
         ,fsms/0, fsms_for_callid/1, metaflows/0
         ,recordings_on/1
+        ,claim_announcement/1, mark_announced/1
         ]).
 
 -export([init/1
@@ -83,6 +84,8 @@
 
 %% The recordings running on each leg konami tracks, whoever started them: see ?CALL_RECORDINGS_KEY.
 -define(RECORDINGS, 'konami_recordings').
+%% The calls whose recording notice has played, so statems seeing recordings start at once announce it once.
+-define(ANNOUNCED, 'konami_announced').
 
 -define(DYN_BINDINGS(CallId), 'call', [{'restrict_to', ?TRACKED_CALL_EVENTS}
                                       ,{'callid', CallId}
@@ -237,6 +240,7 @@ handle_call_event(JObj, Props) ->
 handle_call_event(JObj, _Props, <<"CHANNEL_DESTROY">> = Event) ->
     CallId = kz_call_event:call_id(JObj),
     _ = ets:delete(?RECORDINGS, CallId),
+    _ = ets:delete(?ANNOUNCED, CallId),
     _ = relay_to_pids(CallId, JObj),
     _ = relay_to_fsms(CallId, Event, JObj),
     rm_call_binding(CallId);
@@ -262,6 +266,15 @@ track_recording(_Event, _CallId, _Path) -> 'ok'.
 -spec recordings_on(kz_term:api_binaries()) -> [{kz_term:ne_binary(), kz_term:ne_binary()}].
 recordings_on(CallIds) ->
     lists:append([ets:lookup(?RECORDINGS, CallId) || CallId <- CallIds, is_binary(CallId)]).
+
+-spec claim_announcement(kz_term:ne_binary()) -> boolean().
+claim_announcement(CallId) ->
+    ets:insert_new(?ANNOUNCED, {CallId}).
+
+-spec mark_announced(kz_term:ne_binary()) -> 'ok'.
+mark_announced(CallId) ->
+    'true' = ets:insert(?ANNOUNCED, {CallId}),
+    'ok'.
 
 -spec handle_originate_event(kz_json:object(), kz_term:proplist()) -> any().
 handle_originate_event(JObj, _Props) ->
@@ -359,6 +372,7 @@ originate(Req) ->
 -spec init([]) -> {'ok', state()}.
 init([]) ->
     _ = ets:new(?RECORDINGS, ['named_table', 'public', 'bag']),
+    _ = ets:new(?ANNOUNCED, ['named_table', 'public', 'set']),
     {'ok', #state{cleanup_ref=cleanup_timer()}}.
 
 cleanup_timer() ->
