@@ -40,6 +40,10 @@
         ,code_change/3
         ]).
 
+-ifdef(TEST).
+-export([leg_to_follow/3]).
+-endif.
+
 -include_lib("kazoo_stdlib/include/kz_types.hrl").
 
 -define(SERVER, ?MODULE).
@@ -78,6 +82,8 @@
                ,account_id                :: kz_term:api_ne_binary()
                ,event = 'undefined'       :: kz_call_event:doc() | 'undefined'
                ,origin                    :: kz_term:api_ne_binary()
+               ,other_leg                 :: kz_term:api_ne_binary()
+               ,followed_legs = []        :: kz_term:ne_binaries()
                }).
 -type state() :: #state{}.
 
@@ -100,7 +106,8 @@
                           ]
        ).
 -define(CALL_BINDING(CallId), {'call', [{'callid', CallId}
-                                       ,{'restrict_to', ['RECORD_STOP'
+                                       ,{'restrict_to', ['CHANNEL_BRIDGE'
+                                                        ,'RECORD_STOP'
                                                         ,'CHANNEL_REPLACED'
                                                         ,'CHANNEL_TRANSFEROR'
                                                         ,'CHANNEL_DESTROY'
@@ -146,11 +153,13 @@ handle_call_event(JObj, Props) ->
         {<<"call_event">>, <<"CHANNEL_TRANSFEROR">>} ->
             gen_listener:add_binding(Pid, ?CALL_BINDING(kz_call_event:other_leg_call_id(JObj)));
         {<<"call_event">>, <<"CHANNEL_BRIDGE">>} ->
+            gen_listener:cast(Pid, {'bridged', kz_call_event:call_id(JObj), kz_call_event:other_leg_call_id(JObj)}),
             gen_listener:cast(Pid, 'maybe_start_recording_on_bridge');
         {<<"call_event">>, <<"CHANNEL_ANSWER">>} ->
             gen_listener:cast(Pid, 'maybe_start_recording_on_answer');
         {<<"call_event">>, <<"CHANNEL_REPLACED">>} ->
-            gen_listener:add_binding(Pid, ?CALL_BINDING(kz_call_event:replaced_by(JObj)));
+            gen_listener:add_binding(Pid, ?CALL_BINDING(kz_call_event:replaced_by(JObj))),
+            gen_listener:cast(Pid, {'replaced', kz_call_event:call_id(JObj), kz_call_event:replaced_by(JObj)});
         {<<"call_event">>, <<"RECORD_START">>} ->
             gen_listener:cast(Pid, {'record_start', get_response_media(JObj)});
         {<<"call_event">>, <<"RECORD_STOP">>} ->
@@ -158,7 +167,7 @@ handle_call_event(JObj, Props) ->
             FreeSWITCHNode = kz_call_event:switch_nodename(JObj),
             gen_listener:cast(Pid, {'record_stop', Media, FreeSWITCHNode, JObj});
         {<<"call_event">>, <<"CHANNEL_DESTROY">>} ->
-            gen_listener:cast(Pid, 'channel_destroyed');
+            gen_listener:cast(Pid, {'channel_destroyed', kz_call_event:call_id(JObj), kz_call_event:other_leg_call_id(JObj)});
         {<<"call_event">>, <<"channel_status_resp">>} ->
             handle_channel_status_resp(JObj, Pid);
         {_Cat, _Evt} -> 'ok'
@@ -220,6 +229,8 @@ initialize_state(Call, Data) ->
           ,verb = Verb
           ,account_id = AccountId
           ,origin = Origin
+          ,other_leg = kapps_call:other_leg_call_id(Call)
+          ,followed_legs = [CallId]
           }.
 
 %%------------------------------------------------------------------------------
@@ -265,6 +276,41 @@ handle_cast('stop_recording', #state{media={_, MediaName}
 handle_cast('stop_recording', #state{is_recording='false'}=State) ->
     lager:debug("received stop recording and we're not recording, exiting"),
     {'stop', 'normal', State};
+
+handle_cast({'bridged', CallId, OtherLeg}, #state{followed_legs=[Leg | _]}=State) ->
+    case Leg =:= CallId
+        andalso not kz_term:is_empty(OtherLeg)
+    of
+        'true' -> {'noreply', State#state{other_leg=OtherLeg}};
+        'false' -> {'noreply', State}
+    end;
+
+handle_cast({'replaced', CallId, ReplacedBy}, #state{followed_legs=[CallId | Followed]}=State)
+  when is_binary(ReplacedBy) ->
+    {'noreply', State#state{followed_legs=[ReplacedBy | Followed]}};
+handle_cast({'replaced', _CallId, _ReplacedBy}, State) ->
+    {'noreply', State};
+
+handle_cast({'channel_destroyed', CallId, _OtherLeg}, #state{followed_legs=[Leg | _]}=State)
+  when CallId =/= Leg ->
+    lager:debug("~s was destroyed, the recording is on ~s", [CallId, Leg]),
+    {'noreply', State};
+handle_cast({'channel_destroyed', _CallId, OtherLeg}, #state{is_recording='true'
+                                                            ,stop_received='false'
+                                                            ,call=Call
+                                                            ,other_leg=LastOtherLeg
+                                                            ,followed_legs=Followed
+                                                            }=State) ->
+    FollowTransfer = kz_term:is_true(kapps_call:kvs_fetch('recording_follow_transfer', 'true', Call)),
+    case FollowTransfer
+        andalso leg_to_follow(OtherLeg, LastOtherLeg, Followed)
+    of
+        'false' -> handle_cast('channel_destroyed', State);
+        'undefined' -> handle_cast('channel_destroyed', State);
+        Leg -> {'noreply', follow_leg(Leg, State)}
+    end;
+handle_cast({'channel_destroyed', _CallId, _OtherLeg}, State) ->
+    handle_cast('channel_destroyed', State);
 
 handle_cast('channel_destroyed', #state{is_recording='true'
                                        ,stop_received='false'
@@ -384,6 +430,14 @@ handle_cast({'gen_listener',{'created_queue', Queue}}, #state{call=Call}=State) 
            ],
     {'noreply', State#state{call=kapps_call:exec(Funs, Call)}};
 
+handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{is_recording='true'
+                                                             ,call=Call
+                                                             ,followed_legs=[Leg | _]
+                                                             }=State) ->
+    lager:notice("appears an AMQP reconnect occured, checking on the channel"),
+    _ = kapps_call_command:channel_status(Leg, kapps_call:controller_queue(Call)),
+    {'noreply', State};
+
 handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{record_on_answer='true'}=State) ->
     lager:debug("waiting for answer to start recording"),
     {'noreply', State};
@@ -402,11 +456,6 @@ handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{record_on_answer='
                                                              }=State) ->
     start_recording(Call, MediaName, TimeLimit, Id, SampleRate, RecordMinSec),
     lager:debug("started the recording"),
-    {'noreply', State};
-
-handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{is_recording='true', call=Call}=State) ->
-    lager:notice("appears an AMQP reconnect occured, checking on the channel"),
-    _ = kapps_call_command:channel_status(Call),
     {'noreply', State};
 
 handle_cast(_Msg, State) ->
@@ -746,13 +795,41 @@ start_recording_stop_timer() ->
                       ,?RECORDING_STOP_TIMER_EXPIRED
                       ).
 
+%% The leg a recording moves to when its own leg goes away: the destroyed leg's other leg, else
+%% the leg it was last bridged to. A leg already followed isn't followed again.
+-spec leg_to_follow(kz_term:api_binary(), kz_term:api_binary(), kz_term:ne_binaries()) ->
+          kz_term:api_ne_binary().
+leg_to_follow(<<_, _/binary>> = OtherLeg, _LastOtherLeg, Followed) ->
+    unless_followed(OtherLeg, Followed);
+leg_to_follow(_OtherLeg, <<_, _/binary>> = LastOtherLeg, Followed) ->
+    unless_followed(LastOtherLeg, Followed);
+leg_to_follow(_OtherLeg, _LastOtherLeg, _Followed) ->
+    'undefined'.
+
+-spec unless_followed(kz_term:ne_binary(), kz_term:ne_binaries()) -> kz_term:api_ne_binary().
+unless_followed(Leg, Followed) ->
+    case lists:member(Leg, Followed) of
+        'true' -> 'undefined';
+        'false' -> Leg
+    end.
+
+%% The recording's time limit keeps running from its start: FreeSWITCH ends the recording at that
+%% limit on whichever leg it's on, and its RECORD_STOP arrives on the followed leg.
+-spec follow_leg(kz_term:ne_binary(), state()) -> state().
+follow_leg(Leg, #state{followed_legs=Followed}=State) ->
+    lager:info("channel was destroyed, following the recording to ~s", [Leg]),
+    gen_listener:add_binding(self(), ?CALL_BINDING(Leg)),
+    State#state{followed_legs=[Leg | Followed]
+               ,other_leg='undefined'
+               }.
+
 -spec handle_channel_status_resp(kz_json:object(), pid()) -> 'ok'.
 handle_channel_status_resp(JObj, Pid) ->
     case kz_json:get_ne_binary_value(<<"Status">>, JObj) of
         <<"active">> -> lager:info("channel is still active");
         _Status ->
-            lager:info("channel is ~s, considering it down"),
-            gen_listener:cast(Pid, 'channel_destroyed')
+            lager:info("channel is ~s, considering it down", [_Status]),
+            gen_listener:cast(Pid, {'channel_destroyed', kz_json:get_ne_binary_value(<<"Call-ID">>, JObj), 'undefined'})
     end.
 
 -spec maybe_stop_timer(kz_term:api_reference()) -> 'ok'.
