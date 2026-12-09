@@ -11,3 +11,9 @@ media_name_test_() ->
                 ,<<"50%_off">>
                 ]
     ].
+
+decode_test_() ->
+    [?_assertEqual(<<"50%zz">>, konami_record_call:decode(<<"50%zz">>))
+    ,?_assertEqual(<<"100%">>, konami_record_call:decode(<<"100%">>))
+    ,?_assertEqual(<<"a b/c">>, konami_record_call:decode(<<"a+b%2Fc">>))
+    ].

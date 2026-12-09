@@ -18,7 +18,7 @@
         ]).
 
 -ifdef(TEST).
--export([media_name/1]).
+-export([media_name/1, decode/1]).
 -endif.
 
 -include("konami.hrl").
@@ -156,8 +156,10 @@ media_name(Path) ->
     Ext = filename:extension(Path),
     filename:join(filename:dirname(Path), <<(decode(filename:basename(Path, Ext)))/binary, Ext/binary>>).
 
+-define(IS_HEX(C), ((C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) orelse (C >= $A andalso C =< $F))).
+
 -spec decode(binary()) -> binary().
-decode(<<$%, Hi, Lo, Rest/binary>>) ->
+decode(<<$%, Hi, Lo, Rest/binary>>) when ?IS_HEX(Hi), ?IS_HEX(Lo) ->
     <<(list_to_integer([Hi, Lo], 16)), (decode(Rest))/binary>>;
 decode(<<$+, Rest/binary>>) -> <<$\s, (decode(Rest))/binary>>;
 decode(<<C, Rest/binary>>) -> <<C, (decode(Rest))/binary>>;
