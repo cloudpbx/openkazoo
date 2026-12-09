@@ -193,14 +193,16 @@ rm_call_binding(CallId, Events) ->
         'false' -> really_remove_call_bindings(CallId, Events)
     end.
 
-%% Drops everything but the recording events on the leg, still knowing what it's recording.
+%% Drops everything but the recording events on the leg. The recording binding goes on first and the
+%% leg's recordings are never cleared, so a RECORD_START or RECORD_STOP meanwhile isn't lost.
 -spec watch_recordings_only(kz_term:ne_binary()) -> 'ok'.
 watch_recordings_only(CallId) ->
-    Running = ets:lookup(?RECORDINGS, CallId),
-    rm_call_binding(CallId),
+    catch gproc:unreg(?KONAMI_REG({'fsm', CallId})),
     add_call_binding(CallId, ?RECORDING_EVENTS),
-    'true' = ets:insert(?RECORDINGS, Running),
-    'ok'.
+    case call_has_listeners(CallId) of
+        'true' -> 'ok';
+        'false' -> gen_listener:rm_binding(?SERVER, ?DYN_BINDINGS(CallId, ?TRACKED_CALL_EVENTS -- ?RECORDING_EVENTS))
+    end.
 
 -spec call_has_listeners(kz_term:ne_binary()) -> boolean().
 call_has_listeners(CallId) ->
