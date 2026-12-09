@@ -106,7 +106,8 @@
                           ]
        ).
 -define(CALL_BINDING(CallId), {'call', [{'callid', CallId}
-                                       ,{'restrict_to', ['RECORD_STOP'
+                                       ,{'restrict_to', ['CHANNEL_BRIDGE'
+                                                        ,'RECORD_STOP'
                                                         ,'CHANNEL_REPLACED'
                                                         ,'CHANNEL_TRANSFEROR'
                                                         ,'CHANNEL_DESTROY'
@@ -157,7 +158,8 @@ handle_call_event(JObj, Props) ->
         {<<"call_event">>, <<"CHANNEL_ANSWER">>} ->
             gen_listener:cast(Pid, 'maybe_start_recording_on_answer');
         {<<"call_event">>, <<"CHANNEL_REPLACED">>} ->
-            gen_listener:add_binding(Pid, ?CALL_BINDING(kz_call_event:replaced_by(JObj)));
+            gen_listener:add_binding(Pid, ?CALL_BINDING(kz_call_event:replaced_by(JObj))),
+            gen_listener:cast(Pid, {'replaced', kz_call_event:call_id(JObj), kz_call_event:replaced_by(JObj)});
         {<<"call_event">>, <<"RECORD_START">>} ->
             gen_listener:cast(Pid, {'record_start', get_response_media(JObj)});
         {<<"call_event">>, <<"RECORD_STOP">>} ->
@@ -283,6 +285,16 @@ handle_cast({'bridged', CallId, OtherLeg}, #state{followed_legs=[Leg | _]}=State
         'false' -> {'noreply', State}
     end;
 
+handle_cast({'replaced', CallId, ReplacedBy}, #state{followed_legs=[CallId | Followed]}=State)
+  when is_binary(ReplacedBy) ->
+    {'noreply', State#state{followed_legs=[ReplacedBy | Followed]}};
+handle_cast({'replaced', _CallId, _ReplacedBy}, State) ->
+    {'noreply', State};
+
+handle_cast({'channel_destroyed', CallId, _OtherLeg}, #state{followed_legs=[Leg | _]}=State)
+  when CallId =/= Leg ->
+    lager:debug("~s was destroyed, the recording is on ~s", [CallId, Leg]),
+    {'noreply', State};
 handle_cast({'channel_destroyed', _CallId, OtherLeg}, #state{is_recording='true'
                                                             ,stop_received='false'
                                                             ,call=Call
@@ -418,6 +430,14 @@ handle_cast({'gen_listener',{'created_queue', Queue}}, #state{call=Call}=State) 
            ],
     {'noreply', State#state{call=kapps_call:exec(Funs, Call)}};
 
+handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{is_recording='true'
+                                                             ,call=Call
+                                                             ,followed_legs=[Leg | _]
+                                                             }=State) ->
+    lager:notice("appears an AMQP reconnect occured, checking on the channel"),
+    _ = kapps_call_command:channel_status(Leg, kapps_call:controller_queue(Call)),
+    {'noreply', State};
+
 handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{record_on_answer='true'}=State) ->
     lager:debug("waiting for answer to start recording"),
     {'noreply', State};
@@ -436,14 +456,6 @@ handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{record_on_answer='
                                                              }=State) ->
     start_recording(Call, MediaName, TimeLimit, Id, SampleRate, RecordMinSec),
     lager:debug("started the recording"),
-    {'noreply', State};
-
-handle_cast({'gen_listener',{'is_consuming', 'true'}}, #state{is_recording='true'
-                                                             ,call=Call
-                                                             ,followed_legs=[Leg | _]
-                                                             }=State) ->
-    lager:notice("appears an AMQP reconnect occured, checking on the channel"),
-    _ = kapps_call_command:channel_status(Leg, kapps_call:controller_queue(Call)),
     {'noreply', State};
 
 handle_cast(_Msg, State) ->
