@@ -166,14 +166,19 @@ init({Call, JObj}) ->
 -spec maybe_announce_recording(state(), kz_term:ne_binary(), kz_json:object()) -> state().
 maybe_announce_recording(#state{call=Call}=State, CallId, Evt) ->
     case is_own_leg(State, CallId, kz_call_event:authorizing_id(Evt)) of
-        'true' ->
-            lager:debug("recording started on this phone's leg ~s, announcing it", [CallId]),
-            konami_record_call:announce_start(Call),
-            State#state{announced='true'};
         'false' ->
             lager:debug("recording started on ~s, not this phone's leg", [CallId]),
-            State
+            State;
+        'true' ->
+            _ = konami_event_listener:claim_announcement(State#state.call_id)
+                andalso announce_own_recording(Call, CallId),
+            State#state{announced='true'}
     end.
+
+-spec announce_own_recording(kapps_call:call(), kz_term:ne_binary()) -> 'ok'.
+announce_own_recording(Call, CallId) ->
+    lager:debug("recording started on this phone's leg ~s, announcing it", [CallId]),
+    konami_record_call:announce_start(Call).
 
 -spec is_own_leg(state(), kz_term:ne_binary(), kz_term:api_binary()) -> boolean().
 is_own_leg(#state{listen_on='a', call_id=CallId}, CallId, _AuthorizingId) -> 'true';
@@ -902,3 +907,27 @@ handle_channel_destroy(#state{other_leg=OtherLeg
     State#state{other_leg='undefined'
                ,call=kapps_call:set_other_leg_call_id('undefined', Call)
                }.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+is_own_leg_test_() ->
+    S = #state{binding_digit= <<"*">>, digit_timeout=1},
+    Cases = [{'true', S#state{listen_on='a', call_id= <<"A">>}, <<"A">>, <<"e1">>}
+            ,{'false', S#state{listen_on='a', call_id= <<"A">>}, <<"B">>, <<"e1">>}
+            ,{'true', S#state{listen_on='b', call_id= <<"A">>, other_leg= <<"B">>}, <<"B">>, <<"e2">>}
+            ,{'false', S#state{listen_on='b', call_id= <<"A">>, other_leg= <<"B">>, b_endpoint_id= <<"e1">>}, <<"C">>, <<"e1">>}
+            ,{'false', S#state{listen_on='b', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"A">>, <<"e2">>}
+            ,{'true', S#state{listen_on='b', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"B">>, <<"e1">>}
+            ,{'false', S#state{listen_on='b', call_id= <<"A">>}, <<"B">>, <<"e1">>}
+            ,{'true', S#state{listen_on='ab', call_id= <<"A">>}, <<"A">>, <<"e1">>}
+            ,{'false', S#state{listen_on='ab', call_id= <<"A">>}, <<"B">>, <<"e1">>}
+            ,{'false', S#state{listen_on='ab', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"A">>, <<"e2">>}
+            ,{'true', S#state{listen_on='ab', call_id= <<"A">>, other_leg= <<"B">>, b_endpoint_id= <<"e1">>}, <<"B">>, <<"e2">>}
+            ,{'true', S#state{listen_on='ab', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"B">>, <<"e1">>}
+            ,{'false', S#state{listen_on='ab', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"B">>, <<"e2">>}
+            ],
+    [?_assertEqual(Expected, is_own_leg(State, Leg, AuthorizingId))
+     || {Expected, State, Leg, AuthorizingId} <- Cases
+    ].
+-endif.

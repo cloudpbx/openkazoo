@@ -229,6 +229,7 @@ track(Call, Recorders) ->
 announce_start(Call) ->
     FSMs = lists:usort(lists:flatmap(fun konami_event_listener:fsms_for_callid/1, legs(Call))),
     lists:foreach(fun konami_code_statem:recording_announced/1, FSMs),
+    konami_event_listener:mark_announced(kapps_call:call_id_direct(Call)),
     announce(<<"recording-start">>, Call).
 
 %% `Leg: "Both"' reaches both parties in one command when ecallmgr's
