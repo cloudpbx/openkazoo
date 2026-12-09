@@ -6,6 +6,7 @@
 -module(kzd_metaflows).
 
 -export([new/0]).
+-export([announce_on_answer/1, announce_on_answer/2, set_announce_on_answer/2]).
 -export([binding_digit/1, binding_digit/2, set_binding_digit/2]).
 -export([digit_timeout/1, digit_timeout/2, set_digit_timeout/2]).
 -export([listen_on/1, listen_on/2, set_listen_on/2]).
@@ -25,6 +26,18 @@
 -spec new() -> doc().
 new() ->
     kz_json_schema:default_object(?SCHEMA).
+
+-spec announce_on_answer(doc()) -> boolean().
+announce_on_answer(Doc) ->
+    announce_on_answer(Doc, 'false').
+
+-spec announce_on_answer(doc(), Default) -> boolean() | Default.
+announce_on_answer(Doc, Default) ->
+    kz_json:get_boolean_value([<<"announce_on_answer">>], Doc, Default).
+
+-spec set_announce_on_answer(doc(), boolean()) -> doc().
+set_announce_on_answer(Doc, AnnounceOnAnswer) ->
+    kz_json:set_value([<<"announce_on_answer">>], AnnounceOnAnswer, Doc).
 
 -spec binding_digit(doc()) -> kz_term:ne_binary().
 binding_digit(Doc) ->

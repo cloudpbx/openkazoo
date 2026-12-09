@@ -16,13 +16,16 @@
 -module(konami_record_call).
 
 -export([handle/2
+        ,announce_start/1
         ,number_builder/1
         ]).
 
+-ifdef(TEST).
+-export([media_name/1, decode/1]).
+-endif.
+
 -include("konami.hrl").
 
-%% FreeSWITCH stops every recording on the leg when the stop names this instead of a file.
--define(STOP_ALL, <<"all">>).
 -define(STOP_WAIT_MS, 2 * ?MILLISECONDS_IN_SECOND).
 %% Each on-demand press is a channel variable of its own (Record-On-Demand-<ms> = start | stop), so
 %% the leg's CDR lists every press and none has to be read back to append another.
@@ -68,7 +71,7 @@ on_demand_recording(Data, Call, <<"start">>) ->
     case not_recording(Call) of
         'true' -> handle_recording(Data, Call, <<"start">>);
         'false' ->
-            announce(<<"recording-start">>, Call),
+            announce_start(Call),
             Call
     end;
 on_demand_recording(_Data, Call, <<"stop">>) ->
@@ -110,14 +113,14 @@ handle_recording(Data, Call, <<"start">>) ->
             Call;
         'true' ->
             lager:debug("starting recording, see you on the other side"),
-            announce(<<"recording-start">>, Call),
+            announce_start(Call),
             kapps_call:start_recording(Data, track(Call, []))
     end;
 handle_recording(_Data, Call, <<"stop">>) ->
     Legs = legs(Call),
     Known = running(Call) =/= [] orelse live_recorders(Call) =/= [],
     _ = Known orelse listen_for_stops(Legs),
-    stop_all(Legs, Call),
+    stop_each(Legs, Call),
     Call1 = track(Call, []),
     case Known orelse stopped_any(Legs) of
         'true' ->
@@ -161,24 +164,46 @@ wait_for_stop(Legs, Timeout) ->
     end.
 
 %% Every recording running on the call's legs, whoever started it (the account's or the endpoint's
-%% auto-recording, or konami): a firm's settings record each leg, so one stop has to end them all.
+%% auto-recording, or konami): konami sees each one start on either leg, so one stop can end them all.
 -spec running(kapps_call:call()) -> [{kz_term:ne_binary(), kz_term:ne_binary()}].
 running(Call) ->
     kapps_call:kvs_fetch(?CALL_RECORDINGS_KEY, [], Call).
 
-%% By leg, not by name: an auto-recording can start before konami binds to that leg (on an inbound
-%% call it starts on answer, as the leg is bridged), so konami may never have seen it. Each recording
-%% stopped this way is still stored.
--spec stop_all(kz_term:ne_binaries(), kapps_call:call()) -> 'ok'.
-stop_all(CallIds, Call) ->
-    lists:foreach(fun(CallId) ->
-                          lager:debug("stopping every recording on ~s", [CallId]),
-                          kapps_call_command:stop_record_call([{<<"Media-Name">>, ?STOP_ALL}]
+%% Each recording konami knows of, by name, on its own leg. A leg where it knows of none gets a stop
+%% that names no recording, which ends that leg's latest one.
+-spec stop_each(kz_term:ne_binaries(), kapps_call:call()) -> 'ok'.
+stop_each(Legs, Call) ->
+    Running = running(Call),
+    lists:foreach(fun({CallId, Path}) ->
+                          lager:debug("stopping recording ~s on ~s", [Path, CallId]),
+                          kapps_call_command:stop_record_call([{<<"Media-Name">>, media_name(Path)}]
                                                              ,kapps_call:set_call_id(CallId, Call)
                                                              )
                   end
-                 ,CallIds
+                 ,Running
+                 ),
+    lists:foreach(fun(CallId) ->
+                          lager:debug("stopping the latest recording on ~s, none known there", [CallId]),
+                          kapps_call_command:stop_record_call([], kapps_call:set_call_id(CallId, Call))
+                  end
+                 ,[CallId || CallId <- Legs, not lists:keymember(CallId, 1, Running)]
                  ).
+
+%% A recording's path has its file name encoded, and ecallmgr encodes the name a stop gives it, so
+%% the stop names the path with the file name decoded.
+-spec media_name(kz_term:ne_binary()) -> kz_term:ne_binary().
+media_name(Path) ->
+    Ext = filename:extension(Path),
+    filename:join(filename:dirname(Path), <<(decode(filename:basename(Path, Ext)))/binary, Ext/binary>>).
+
+-define(IS_HEX(C), ((C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) orelse (C >= $A andalso C =< $F))).
+
+-spec decode(binary()) -> binary().
+decode(<<$%, Hi, Lo, Rest/binary>>) when ?IS_HEX(Hi), ?IS_HEX(Lo) ->
+    <<(list_to_integer([Hi, Lo], 16)), (decode(Rest))/binary>>;
+decode(<<$+, Rest/binary>>) -> <<$\s, (decode(Rest))/binary>>;
+decode(<<C, Rest/binary>>) -> <<C, (decode(Rest))/binary>>;
+decode(<<>>) -> <<>>.
 
 %% A recorder exits once its recording is stored, whoever stopped it: konami, its time
 %% limit, or another party. Stop drops the one it stops, so only the rest are checked here.
@@ -199,6 +224,15 @@ is_live(Pid) ->
 -spec track(kapps_call:call(), [{kz_term:ne_binary(), pid()}]) -> kapps_call:call().
 track(Call, Recorders) ->
     kapps_call:set_recordings(queue:from_list(Recorders), Call).
+
+%% The call's statems are told first, so a phone that announces its own recordings doesn't
+%% announce this one again when it starts.
+-spec announce_start(kapps_call:call()) -> 'ok'.
+announce_start(Call) ->
+    FSMs = lists:usort(lists:flatmap(fun konami_event_listener:fsms_for_callid/1, legs(Call))),
+    lists:foreach(fun konami_code_statem:recording_announced/1, FSMs),
+    konami_event_listener:mark_announced(kapps_call:call_id_direct(Call)),
+    announce(<<"recording-start">>, Call).
 
 %% `Leg: "Both"' reaches both parties in one command when ecallmgr's
 %% `is_bridged/1' is true at the moment the command runs (the common

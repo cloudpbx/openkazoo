@@ -13,6 +13,7 @@
 -export([start/2
         ,event/4
         ,transfer_to/2
+        ,recording_announced/1
         ]).
 
 %% gen_statem callbacks
@@ -57,6 +58,9 @@
                ,started_at = erlang:monotonic_time() :: integer()
                ,metaflows = [] :: [pid()]
                ,successor :: pid() | 'undefined'
+
+               ,announce_on_answer = 'false' :: boolean()
+               ,announced = 'false' :: boolean()
                }).
 -type recording_ref() :: {kz_term:ne_binary(), pid()}.
 -type state() :: #state{}.
@@ -150,9 +154,47 @@ init({Call, JObj}) ->
                             ,call_id=kapps_call:call_id_direct(Call)
 
                             ,b_endpoint_id=BEndpointId
+                            ,announce_on_answer=kz_json:is_true(<<"Announce-On-Answer">>, JObj)
                             }
     ,[{'next_event', 'internal', 'take_over'}]
     }.
+
+%% A phone that can't play the recording notice itself (a deskphone) has `announce_on_answer` in its
+%% metaflows: the first recording on its own leg is announced to both people, once per call. Whoever
+%% announces (this statem, another phone's on the call, or a start konami runs) tells the call's
+%% statems first.
+-spec maybe_announce_recording(state(), kz_term:ne_binary(), kz_json:object()) -> state().
+maybe_announce_recording(#state{call=Call}=State, CallId, Evt) ->
+    case is_own_leg(State, CallId, kz_call_event:authorizing_id(Evt)) of
+        'false' ->
+            lager:debug("recording started on ~s, not this phone's leg", [CallId]),
+            State;
+        'true' ->
+            _ = konami_event_listener:claim_announcement(State#state.call_id)
+                andalso announce_own_recording(Call, CallId),
+            State#state{announced='true'}
+    end.
+
+-spec announce_own_recording(kapps_call:call(), kz_term:ne_binary()) -> 'ok'.
+announce_own_recording(Call, CallId) ->
+    lager:debug("recording started on this phone's leg ~s, announcing it", [CallId]),
+    konami_record_call:announce_start(Call).
+
+-spec is_own_leg(state(), kz_term:ne_binary(), kz_term:api_binary()) -> boolean().
+is_own_leg(#state{listen_on='a', call_id=CallId}, CallId, _AuthorizingId) -> 'true';
+is_own_leg(#state{listen_on='b', other_leg=OtherLeg}, OtherLeg, _AuthorizingId) -> 'true';
+is_own_leg(#state{listen_on='b', other_leg='undefined', b_endpoint_id=EndpointId}, _CallId, EndpointId)
+  when is_binary(EndpointId) -> 'true';
+is_own_leg(#state{listen_on='ab', b_endpoint_id='undefined', call_id=CallId}, CallId, _AuthorizingId) -> 'true';
+is_own_leg(#state{listen_on='ab', other_leg=OtherLeg, b_endpoint_id=EndpointId}, OtherLeg, _AuthorizingId)
+  when is_binary(EndpointId) -> 'true';
+is_own_leg(#state{listen_on='ab', other_leg='undefined', b_endpoint_id=EndpointId}, _CallId, EndpointId)
+  when is_binary(EndpointId) -> 'true';
+is_own_leg(_State, _CallId, _AuthorizingId) -> 'false'.
+
+-spec recording_announced(pid()) -> 'ok'.
+recording_announced(FSM) ->
+    gen_statem:cast(FSM, 'recording_announced').
 
 -spec callback_mode() -> 'state_functions'.
 callback_mode() ->
@@ -262,11 +304,18 @@ handle_event({'recordings', Metaflow, Added, Removed}, StateName, #state{call=Ca
                                          }};
 handle_event({'hand_over', Newer, ControlQueue, StartedAt, CallId, ListenOn}, _StateName, State) ->
     maybe_hand_over(Newer, ControlQueue, StartedAt, CallId, ListenOn, State);
+handle_event('recording_announced', StateName, State) ->
+    {'next_state', StateName, State#state{announced='true'}};
 handle_event(?EVENT(_CallId, <<"CHANNEL_ANSWER">>, Evt)
             ,StateName
             ,State
             ) ->
     {'next_state', StateName, handle_channel_answer(State, kz_call_event:call_id(Evt), Evt)};
+handle_event(?EVENT(CallId, <<"RECORD_START">>, Evt)
+            ,StateName
+            ,#state{announce_on_answer='true', announced='false'}=State
+            ) ->
+    {'next_state', StateName, maybe_announce_recording(State, CallId, Evt)};
 handle_event(?EVENT(CallId, <<"CHANNEL_BRIDGE">>, Evt)
             ,StateName
             ,#state{call_id=CallId}=State
@@ -372,6 +421,8 @@ maybe_hand_over(Newer, <<_/binary>> = ControlQueue, StartedAt, CallId, ListenOn
         _Moved ->
             lager:debug("leg ~s moved to a newer statem, handing over", [CallId]),
             gen_statem:cast(Newer, {'recordings', 'undefined', recordings(Call), []}),
+            _ = State#state.announced
+                andalso recording_announced(Newer),
             finish_hand_over(disarm_state(State#state{successor=Newer}))
     end;
 maybe_hand_over(_Newer, _ControlQueue, _StartedAt, _CallId, _ListenOn, _State) ->
@@ -856,3 +907,27 @@ handle_channel_destroy(#state{other_leg=OtherLeg
     State#state{other_leg='undefined'
                ,call=kapps_call:set_other_leg_call_id('undefined', Call)
                }.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+is_own_leg_test_() ->
+    S = #state{binding_digit= <<"*">>, digit_timeout=1},
+    Cases = [{'true', S#state{listen_on='a', call_id= <<"A">>}, <<"A">>, <<"e1">>}
+            ,{'false', S#state{listen_on='a', call_id= <<"A">>}, <<"B">>, <<"e1">>}
+            ,{'true', S#state{listen_on='b', call_id= <<"A">>, other_leg= <<"B">>}, <<"B">>, <<"e2">>}
+            ,{'false', S#state{listen_on='b', call_id= <<"A">>, other_leg= <<"B">>, b_endpoint_id= <<"e1">>}, <<"C">>, <<"e1">>}
+            ,{'false', S#state{listen_on='b', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"A">>, <<"e2">>}
+            ,{'true', S#state{listen_on='b', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"B">>, <<"e1">>}
+            ,{'false', S#state{listen_on='b', call_id= <<"A">>}, <<"B">>, <<"e1">>}
+            ,{'true', S#state{listen_on='ab', call_id= <<"A">>}, <<"A">>, <<"e1">>}
+            ,{'false', S#state{listen_on='ab', call_id= <<"A">>}, <<"B">>, <<"e1">>}
+            ,{'false', S#state{listen_on='ab', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"A">>, <<"e2">>}
+            ,{'true', S#state{listen_on='ab', call_id= <<"A">>, other_leg= <<"B">>, b_endpoint_id= <<"e1">>}, <<"B">>, <<"e2">>}
+            ,{'true', S#state{listen_on='ab', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"B">>, <<"e1">>}
+            ,{'false', S#state{listen_on='ab', call_id= <<"A">>, b_endpoint_id= <<"e1">>}, <<"B">>, <<"e2">>}
+            ],
+    [?_assertEqual(Expected, is_own_leg(State, Leg, AuthorizingId))
+     || {Expected, State, Leg, AuthorizingId} <- Cases
+    ].
+-endif.

@@ -3,6 +3,11 @@
     "_id": "metaflows",
     "description": "Actions applied to a call outside of the normal callflow, initiated by the caller(s)",
     "properties": {
+        "announce_on_answer": {
+            "default": false,
+            "description": "Play the recording notice to everyone on the call when this endpoint's own leg starts recording, unless konami already announced it",
+            "type": "boolean"
+        },
         "binding_digit": {
             "default": "*",
             "description": "What DTMF will trigger the collection and analysis of the subsequent DTMF sequence",
