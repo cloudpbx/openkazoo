@@ -9,6 +9,7 @@
 -export([start_link/0
         ,add_call_binding/1, add_call_binding/2
         ,rm_call_binding/1, rm_call_binding/2
+        ,watch_recordings_only/1
         ,add_konami_binding/1, rm_konami_binding/1
         ,handle_call_event/2
         ,handle_originate_event/2
@@ -75,6 +76,7 @@
                              ,<<"CHANNEL_REPLACED">>
                              ,<<"CHANNEL_TRANSFEREE">>
                              ,<<"DTMF">>
+                             ,<<"LEG_CREATED">>
                              ,<<"RECORD_START">>
                              ,<<"RECORD_STOP">>
                              ]).
@@ -189,6 +191,17 @@ rm_call_binding(CallId, Events) ->
     case call_has_listeners(CallId) of
         'true' -> 'ok';
         'false' -> really_remove_call_bindings(CallId, Events)
+    end.
+
+%% Drops everything but the recording events on the leg. The recording binding goes on first and the
+%% leg's recordings are never cleared, so a RECORD_START or RECORD_STOP meanwhile isn't lost.
+-spec watch_recordings_only(kz_term:ne_binary()) -> 'ok'.
+watch_recordings_only(CallId) ->
+    catch gproc:unreg(?KONAMI_REG({'fsm', CallId})),
+    add_call_binding(CallId, ?RECORDING_EVENTS),
+    case call_has_listeners(CallId) of
+        'true' -> 'ok';
+        'false' -> gen_listener:rm_binding(?SERVER, ?DYN_BINDINGS(CallId, ?TRACKED_CALL_EVENTS -- ?RECORDING_EVENTS))
     end.
 
 -spec call_has_listeners(kz_term:ne_binary()) -> boolean().

@@ -49,6 +49,8 @@
                ,b_collected_dtmf = <<>> :: binary()
                ,b_endpoint_id :: kz_term:api_binary()
                ,b_leg_armed = 'false' :: boolean()
+               ,answered_elsewhere = [] :: kz_term:ne_binaries()
+               ,bridged_to :: kz_term:api_binary()
 
                ,call_id :: kz_term:api_ne_binary()
                ,other_leg :: kz_term:api_binary()
@@ -285,6 +287,20 @@ handle_event(?EVENT(OtherLeg, <<"CHANNEL_DESTROY">>, _Evt)
             ,#state{other_leg=OtherLeg}=State
             ) ->
     {'next_state', StateName, handle_channel_destroy(State, OtherLeg)};
+%% A leg the a-leg creates (a callee's phone) can start recording on its answer, before konami sees
+%% that answer or the bridge, so each one is watched from its creation until it ends.
+handle_event(?EVENT(CallId, <<"LEG_CREATED">>, Evt)
+            ,StateName
+            ,#state{call_id=CallId}=State
+            ) ->
+    maybe_add_call_event_bindings(kz_call_event:other_leg_call_id(Evt)),
+    {'next_state', StateName, State};
+handle_event(?EVENT(Leg, <<"CHANNEL_DESTROY">>, _Evt)
+            ,StateName
+            ,State
+            ) ->
+    konami_event_listener:rm_call_binding(Leg),
+    {'next_state', StateName, State};
 handle_event(?EVENT(_UUID, _EventName, _Evt)
             ,StateName
             ,#state{call_id=_CallId
@@ -315,6 +331,7 @@ terminate(_Reason, _StateName, #state{call_id=CallId
     konami_event_listener:rm_call_binding(CallId),
     konami_event_listener:rm_call_binding(OtherLeg),
     konami_event_listener:rm_call_binding(OtherLeg, ?RECORDING_EVENTS),
+    konami_event_listener:rm_call_binding(CallId, ?RECORDING_EVENTS),
     konami_event_listener:rm_konami_binding(CallId),
     konami_event_listener:rm_konami_binding(OtherLeg),
     ?WSD_STOP(),
@@ -430,9 +447,11 @@ is_a_leg(Call, <<_/binary>> = EndpointId) ->
 is_a_leg(Call, JObj) ->
     is_a_leg(Call, kz_json:get_value(<<"Endpoint-ID">>, JObj)).
 
+%% With the recording events, konami knows when this leg is already recorded.
 -define(B_LEG_EVENTS, [<<"DTMF">>, <<"CHANNEL_ANSWER">>
                       ,<<"CHANNEL_BRIDGE">>, <<"CHANNEL_TRANSFEREE">>
                       ,<<"CHANNEL_REPLACED">>
+                      ,<<"RECORD_START">>, <<"RECORD_STOP">>
                       ]).
 
 -spec listen_on(kapps_call:call(), kz_json:object()) -> 'a' | 'b' | 'ab'.
@@ -693,26 +712,41 @@ maybe_other_leg_answered(#state{listen_on='b'
     lager:debug("ignoring channel -s answering for endpoint ~s", [CallId, EndpointId]),
     State;
 %% Each of a callee's endpoints with metaflows gets its own 'b' statem: only its own endpoint's answer counts.
+%% A bridge and the answer it follows reach the statem by different routes, in either order, so the
+%% legs other endpoints answered are kept until the a-leg bridges.
 maybe_other_leg_answered(#state{listen_on='b'
                                ,b_endpoint_id=BEndpointId
+                               ,bridged_to=BridgedTo
+                               ,answered_elsewhere=Elsewhere
                                }=State
-                        ,_OtherLeg
+                        ,OtherLeg
                         ,EndpointId
                         ) when BEndpointId =/= 'undefined'
                                andalso BEndpointId =/= EndpointId ->
     lager:debug("ignoring endpoint ~s answering, listening for ~s", [EndpointId, BEndpointId]),
-    State;
+    case OtherLeg =:= BridgedTo of
+        'true' ->
+            lager:debug("a-leg bridged to ~s, another endpoint's leg...done here", [OtherLeg]),
+            exit('normal');
+        'false' -> State#state{answered_elsewhere=[OtherLeg | Elsewhere]}
+    end;
 maybe_other_leg_answered(#state{listen_on='b'
+                               ,call_id=CallId
                                ,call=Call
+                               ,bridged_to=BridgedTo
                                }=State
                         ,OtherLeg
                         ,EndpointId
                         ) ->
     lager:debug("yay, our endpoint ~s answered on ~s", [EndpointId, OtherLeg]),
     maybe_add_call_event_bindings(OtherLeg),
-    State#state{other_leg=OtherLeg
-               ,call=kapps_call:set_other_leg_call_id(OtherLeg, Call)
-               };
+    State1 = State#state{other_leg=OtherLeg
+                        ,call=kapps_call:set_other_leg_call_id(OtherLeg, Call)
+                        },
+    case OtherLeg =:= BridgedTo of
+        'true' -> handle_channel_bridge(State1, CallId, OtherLeg);
+        'false' -> State1
+    end;
 maybe_other_leg_answered(State, _CallId, _EndpointId) ->
     lager:debug("ignoring channel ~s answering for endpoint ~s", [_CallId, _EndpointId]),
     State.
@@ -731,9 +765,22 @@ handle_channel_bridge(#state{call_id=CallId
                };
 handle_channel_bridge(#state{call_id=CallId
                             ,listen_on='b'
+                            ,other_leg='undefined'
+                            ,answered_elsewhere=Elsewhere
+                            }=State, CallId, OtherLeg) ->
+    case lists:member(OtherLeg, Elsewhere) of
+        'true' ->
+            lager:debug("a-leg ~s bridged to another endpoint, ours never answered...done here", [CallId]),
+            exit('normal');
+        'false' ->
+            lager:debug("a-leg ~s bridged to ~s before its answer reached us, waiting for it", [CallId, OtherLeg]),
+            State#state{bridged_to=OtherLeg}
+    end;
+handle_channel_bridge(#state{call_id=CallId
+                            ,listen_on='b'
                             }=State, CallId, _OtherLeg) ->
     lager:debug("joy, 'b' is bridged to ~s. Removing binding to a-leg", [CallId]),
-    konami_event_listener:rm_call_binding(CallId),
+    konami_event_listener:watch_recordings_only(CallId),
     konami_event_listener:rm_konami_binding(CallId),
     State;
 handle_channel_bridge(#state{call_id=CallId
