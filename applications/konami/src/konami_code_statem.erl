@@ -287,6 +287,20 @@ handle_event(?EVENT(OtherLeg, <<"CHANNEL_DESTROY">>, _Evt)
             ,#state{other_leg=OtherLeg}=State
             ) ->
     {'next_state', StateName, handle_channel_destroy(State, OtherLeg)};
+%% A leg the a-leg creates (a callee's phone) can start recording on its answer, before konami sees
+%% that answer or the bridge, so each one is watched from its creation until it ends.
+handle_event(?EVENT(CallId, <<"LEG_CREATED">>, Evt)
+            ,StateName
+            ,#state{call_id=CallId}=State
+            ) ->
+    maybe_add_call_event_bindings(kz_call_event:other_leg_call_id(Evt)),
+    {'next_state', StateName, State};
+handle_event(?EVENT(Leg, <<"CHANNEL_DESTROY">>, _Evt)
+            ,StateName
+            ,State
+            ) ->
+    konami_event_listener:rm_call_binding(Leg),
+    {'next_state', StateName, State};
 handle_event(?EVENT(_UUID, _EventName, _Evt)
             ,StateName
             ,#state{call_id=_CallId
