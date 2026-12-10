@@ -27,6 +27,7 @@
 -define(CACHE_PROPS, [{'origin_bindings', ?ORIGIN_BINDINGS}]).
 
 -define(CHILDREN, [?CACHE_ARGS(?CACHE_NAME, ?CACHE_PROPS)
+                  ,?SUPER('kz_endpoint_recording_holds_sup')
                   ,?WORKER('kz_endpoint_recording')
                   ]
        ).

@@ -41,11 +41,12 @@
         ]).
 
 -ifdef(TEST).
--export([leg_to_follow/3
-        ,file_gaps/4
+-export([leg_to_follow/3]).
+-endif.
+
+-export([file_gaps/4
         ,hold_gaps_json/1
         ]).
--endif.
 
 -include_lib("kazoo_stdlib/include/kz_types.hrl").
 

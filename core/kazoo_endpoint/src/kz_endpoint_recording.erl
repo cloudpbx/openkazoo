@@ -478,7 +478,9 @@ maybe_log_start_recording(Pid, JObj) ->
 maybe_log_start_recording(_Pid, 'undefined', _JObj) -> 'ok';
 maybe_log_start_recording(_Pid, EndpointId, JObj) ->
     {_Dir, Media} = get_response_media(JObj),
-    lager:debug("endpoint ~s is being recorded in media ~s", [EndpointId, Media]).
+    lager:debug("endpoint ~s is being recorded in media ~s", [EndpointId, Media]),
+    _ = kz_endpoint_recording_holds_sup:start_tracking(kz_call_event:call_id(JObj), Media),
+    'ok'.
 
 maybe_save_recording(Pid, JObj) ->
     kz_util:put_callid(JObj),
