@@ -41,7 +41,10 @@
         ]).
 
 -ifdef(TEST).
--export([leg_to_follow/3]).
+-export([leg_to_follow/3
+        ,add_hold_gap/4
+        ,hold_gaps_json/1
+        ]).
 -endif.
 
 -include_lib("kazoo_stdlib/include/kz_types.hrl").
@@ -84,8 +87,13 @@
                ,origin                    :: kz_term:api_ne_binary()
                ,other_leg                 :: kz_term:api_ne_binary()
                ,followed_legs = []        :: kz_term:ne_binaries()
+               ,record_started_at         :: integer() | 'undefined'
+               ,hold_since                :: integer() | 'undefined'
+               ,hold_gaps = []            :: [hold_gap()]
                }).
 -type state() :: #state{}.
+%% {offset into the file, length} in milliseconds
+-type hold_gap() :: {non_neg_integer(), non_neg_integer()}.
 
 -define(STORAGE_RETRY_TIMES(AccountId)
        ,kz_media_config:storage_retry_times(AccountId)
@@ -100,6 +108,8 @@
                                                      ,'CHANNEL_REPLACED'
                                                      ,'CHANNEL_TRANSFEROR'
                                                      ,'CHANNEL_DESTROY'
+                                                     ,'CHANNEL_HOLD'
+                                                     ,'CHANNEL_UNHOLD'
                                                      ]}
                                     ]}
                           ,{'self', []}
@@ -111,6 +121,8 @@
                                                         ,'CHANNEL_REPLACED'
                                                         ,'CHANNEL_TRANSFEROR'
                                                         ,'CHANNEL_DESTROY'
+                                                        ,'CHANNEL_HOLD'
+                                                        ,'CHANNEL_UNHOLD'
                                                         ]
                                         }
                                        ]
@@ -166,6 +178,10 @@ handle_call_event(JObj, Props) ->
             Media = get_response_media(JObj),
             FreeSWITCHNode = kz_call_event:switch_nodename(JObj),
             gen_listener:cast(Pid, {'record_stop', Media, FreeSWITCHNode, JObj});
+        {<<"call_event">>, <<"CHANNEL_HOLD">>} ->
+            gen_listener:cast(Pid, {'hold', kz_call_event:call_id(JObj), now_ms()});
+        {<<"call_event">>, <<"CHANNEL_UNHOLD">>} ->
+            gen_listener:cast(Pid, {'unhold', kz_call_event:call_id(JObj), now_ms()});
         {<<"call_event">>, <<"CHANNEL_DESTROY">>} ->
             gen_listener:cast(Pid, {'channel_destroyed', kz_call_event:call_id(JObj), kz_call_event:other_leg_call_id(JObj)});
         {<<"call_event">>, <<"channel_status_resp">>} ->
@@ -259,9 +275,22 @@ handle_cast({'record_start', {_, Media}}, #state{media={_, Media}
                                                 }=State) ->
     lager:debug("record start received for ~s", [Media]),
     maybe_stop_timer(TRef),
-    {'noreply', State#state{is_recording='true'}};
+    {'noreply', State#state{is_recording='true'
+                           ,record_started_at=now_ms()
+                           }};
 handle_cast({'record_start', _}, #state{timer_ref=TRef}=State) ->
     maybe_stop_timer(TRef),
+    {'noreply', State};
+
+handle_cast({'hold', CallId, At}, #state{followed_legs=[CallId | _]
+                                        ,hold_since='undefined'
+                                        }=State) ->
+    {'noreply', State#state{hold_since=At}};
+handle_cast({'hold', _CallId, _At}, State) ->
+    {'noreply', State};
+handle_cast({'unhold', CallId, At}, #state{followed_legs=[CallId | _]}=State) ->
+    {'noreply', end_hold(At, State)};
+handle_cast({'unhold', _CallId, _At}, State) ->
     {'noreply', State};
 
 handle_cast('stop_recording', #state{media={_, MediaName}
@@ -338,12 +367,15 @@ handle_cast({'record_stop', {_, MediaName}=Media, FS, EventJObj},
                   ,timer_ref=TRef
                   }=State) ->
     lager:debug("received record_stop, storing recording ~s", [MediaName]),
+    #state{hold_gaps=HoldGaps} = end_hold(now_ms(), State),
     Call1 = kapps_call:kvs_store(<<"FreeSwitch-Node">>, FS, Call),
     Call2 = kapps_call:set_switch_nodename(FS, Call1),
     gen_server:cast(self(), 'store_recording'),
     maybe_stop_timer(TRef),
     {'noreply', State#state{media=Media
                            ,call=Call2
+                           ,hold_since='undefined'
+                           ,hold_gaps=HoldGaps
                            ,stop_received='true'
                            ,event=EventJObj
                            ,timer_ref='undefined'
@@ -547,6 +579,7 @@ store_recording_meta(#state{call=Call
                            ,url=Url
                            ,event=EventJObj
                            ,origin=Origin
+                           ,hold_gaps=HoldGaps
                            }) ->
     CallId = kapps_call:call_id(Call),
     Timestamp = kz_call_event:timestamp(EventJObj),
@@ -569,6 +602,7 @@ store_recording_meta(#state{call=Call
                      ,{<<"duration">>, Seconds}
                      ,{<<"duration_ms">>, Length}
                      ,{<<"from">>, kapps_call:from(Call)}
+                     ,{<<"hold_gaps">>, hold_gaps_json(HoldGaps)}
                      ,{<<"interaction_id">>, InteractionId}
                      ,{<<"media_source">>, <<"recorded">>}
                      ,{<<"media_type">>, Ext}
@@ -819,9 +853,42 @@ unless_followed(Leg, Followed) ->
 follow_leg(Leg, #state{followed_legs=Followed}=State) ->
     lager:info("channel was destroyed, following the recording to ~s", [Leg]),
     gen_listener:add_binding(self(), ?CALL_BINDING(Leg)),
-    State#state{followed_legs=[Leg | Followed]
-               ,other_leg='undefined'
+    State1 = end_hold(now_ms(), State),
+    State1#state{followed_legs=[Leg | Followed]
+                ,other_leg='undefined'
+                }.
+
+%% FreeSWITCH writes nothing while the recorded leg is held, so the file is
+%% shorter than the call by each hold. Note where each gap falls in the file.
+-spec end_hold(integer(), state()) -> state().
+end_hold(_At, #state{hold_since='undefined'}=State) -> State;
+end_hold(_At, #state{record_started_at='undefined'}=State) ->
+    State#state{hold_since='undefined'};
+end_hold(At, #state{hold_since=Since
+                   ,record_started_at=StartedAt
+                   ,hold_gaps=Gaps
+                   }=State) ->
+    State#state{hold_since='undefined'
+               ,hold_gaps=add_hold_gap(max(Since, StartedAt), At, StartedAt, Gaps)
                }.
+
+-spec add_hold_gap(integer(), integer(), integer(), [hold_gap()]) -> [hold_gap()].
+add_hold_gap(From, To, _StartedAt, Gaps) when To =< From -> Gaps;
+add_hold_gap(From, To, StartedAt, Gaps) ->
+    Held = lists:sum([Length || {_, Length} <- Gaps]),
+    Gaps ++ [{From - StartedAt - Held, To - From}].
+
+-spec hold_gaps_json([hold_gap()]) -> kz_term:api_objects().
+hold_gaps_json([]) -> 'undefined';
+hold_gaps_json(Gaps) ->
+    [kz_json:from_list([{<<"offset_ms">>, Offset}
+                       ,{<<"duration_ms">>, Length}
+                       ])
+     || {Offset, Length} <- Gaps
+    ].
+
+-spec now_ms() -> integer().
+now_ms() -> erlang:monotonic_time('millisecond').
 
 -spec handle_channel_status_resp(kz_json:object(), pid()) -> 'ok'.
 handle_channel_status_resp(JObj, Pid) ->
