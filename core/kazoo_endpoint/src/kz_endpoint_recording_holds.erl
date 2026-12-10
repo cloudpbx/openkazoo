@@ -94,8 +94,7 @@ handle_cast({'record_stop', StopAt, JObj}, #{media := MediaName}=State) ->
         MediaName ->
             #{holds := Holds, started_at := StartedAt} = end_hold(StopAt, State),
             Gaps = kzc_recording:file_gaps(Holds, StopAt, StartedAt, kz_call_event:recording_length(JObj)),
-            maybe_note_gaps(Gaps, JObj),
-            {'stop', 'normal', State};
+            maybe_note_gaps(Gaps, JObj, State);
         _Other -> {'noreply', State}
     end;
 handle_cast('channel_destroyed', State) ->
@@ -107,6 +106,8 @@ handle_cast(_Msg, State) ->
 -spec handle_info(any(), state()) -> kz_types:handle_info_ret_state(state()).
 handle_info('stop', State) ->
     {'stop', 'normal', State};
+handle_info({'note_gaps', Db, DocId, Gaps, Attempts}, State) ->
+    note_gaps(Db, DocId, Gaps, Attempts, State);
 handle_info(_Info, State) ->
     {'noreply', State}.
 
@@ -128,22 +129,25 @@ end_hold(At, #{hold_since := Since, holds := Holds}=State) ->
           ,holds => [{Since, At} || At > Since] ++ Holds
           }.
 
--spec maybe_note_gaps([{non_neg_integer(), non_neg_integer()}], kz_json:object()) -> 'ok'.
-maybe_note_gaps([], _JObj) -> 'ok';
-maybe_note_gaps(Gaps, JObj) ->
+-spec maybe_note_gaps([{non_neg_integer(), non_neg_integer()}], kz_json:object(), state()) ->
+                             kz_types:handle_cast_ret_state(state()).
+maybe_note_gaps([], _JObj, State) -> {'stop', 'normal', State};
+maybe_note_gaps(Gaps, JObj, State) ->
     AccountId = kz_call_event:account_id(JObj),
     {Year, Month, _} = erlang:date(),
     Db = kz_util:format_account_modb(kazoo_modb:get_modb(AccountId, Year, Month), 'encoded'),
     DocId = kz_call_event:custom_channel_var(JObj, <<"Media-Recording-ID">>),
-    note_gaps(Db, DocId, kzc_recording:hold_gaps_json(Gaps), ?DOC_ATTEMPTS).
+    note_gaps(Db, DocId, kzc_recording:hold_gaps_json(Gaps), ?DOC_ATTEMPTS, State).
 
 %% kz_endpoint_recording stores the document on the same RECORD_STOP, maybe on another node.
 %% Wait for it rather than create it: it isn't stored over a document that already exists.
--spec note_gaps(kz_term:ne_binary(), kz_term:api_ne_binary(), kz_json:objects(), non_neg_integer()) -> 'ok'.
-note_gaps(_Db, 'undefined', _Gaps, _Attempts) -> 'ok';
-note_gaps(_Db, DocId, _Gaps, 0) ->
-    lager:info("recording ~s was not stored in time to note its holds", [DocId]);
-note_gaps(Db, DocId, Gaps, Attempts) ->
+-spec note_gaps(kz_term:ne_binary(), kz_term:api_ne_binary(), kz_json:objects(), non_neg_integer(), state()) ->
+                       {'noreply', state()} | {'stop', 'normal', state()}.
+note_gaps(_Db, 'undefined', _Gaps, _Attempts, State) -> {'stop', 'normal', State};
+note_gaps(_Db, DocId, _Gaps, 0, State) ->
+    lager:info("recording ~s was not stored in time to note its holds", [DocId]),
+    {'stop', 'normal', State};
+note_gaps(Db, DocId, Gaps, Attempts, State) ->
     case kz_datamgr:open_doc(Db, DocId) of
         {'ok', _Doc} ->
             Update = [{'update', [{<<"hold_gaps">>, Gaps}]}
@@ -152,12 +156,14 @@ note_gaps(Db, DocId, Gaps, Attempts) ->
             case kz_datamgr:update_doc(Db, DocId, Update) of
                 {'ok', _} -> lager:debug("noted ~b holds on recording ~s", [length(Gaps), DocId]);
                 {'error', _E} -> lager:info("failed to note holds on recording ~s: ~p", [DocId, _E])
-            end;
+            end,
+            {'stop', 'normal', State};
         {'error', 'not_found'} ->
-            timer:sleep(?DOC_RETRY_MS),
-            note_gaps(Db, DocId, Gaps, Attempts - 1);
+            _ = erlang:send_after(?DOC_RETRY_MS, self(), {'note_gaps', Db, DocId, Gaps, Attempts - 1}),
+            {'noreply', State};
         {'error', _E} ->
-            lager:info("failed to open recording ~s to note its holds: ~p", [DocId, _E])
+            lager:info("failed to open recording ~s to note its holds: ~p", [DocId, _E]),
+            {'stop', 'normal', State}
     end.
 
 -spec now_ms() -> integer().

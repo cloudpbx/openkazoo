@@ -280,6 +280,7 @@ handle_cast({'record_start', {_, Media}}, #state{media={_, Media}
     maybe_stop_timer(TRef),
     {'noreply', State#state{is_recording='true'
                            ,record_started_at=now_ms()
+                           ,holds=[]
                            }};
 handle_cast({'record_start', _}, #state{timer_ref=TRef}=State) ->
     maybe_stop_timer(TRef),
