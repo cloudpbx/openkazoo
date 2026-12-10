@@ -71,6 +71,26 @@
             "name": "from",
             "type": "string"
         },
+        "hold_gaps": {
+            "description": "Where a hold left nothing in the stored file. The recorded leg's holds, each as a position in the file and how long it lasted; absent when there were none",
+            "items": {
+                "properties": {
+                    "duration_ms": {
+                        "description": "How long the hold lasted",
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "offset_ms": {
+                        "description": "Where in the stored file the hold falls",
+                        "minimum": 0,
+                        "type": "integer"
+                    }
+                },
+                "type": "object"
+            },
+            "name": "hold_gaps",
+            "type": "array"
+        },
         "interaction_id": {
             "description": "interaction_id",
             "name": "interaction_id",
@@ -112,7 +132,7 @@
             "type": "string"
         },
         "start": {
-            "description": "start timestamp, in Gregorian seconds",
+            "description": "start timestamp, in Gregorian seconds. It is the stop time less the file's length, so after a hold it is late by the hold_gaps' total",
             "name": "start",
             "type": "integer"
         },
