@@ -130,7 +130,7 @@ end_hold(At, #{hold_since := Since, holds := Holds}=State) ->
           }.
 
 -spec maybe_note_gaps([{non_neg_integer(), non_neg_integer()}], kz_json:object(), state()) ->
-                             kz_types:handle_cast_ret_state(state()).
+          kz_types:handle_cast_ret_state(state()).
 maybe_note_gaps([], _JObj, State) -> {'stop', 'normal', State};
 maybe_note_gaps(Gaps, JObj, State) ->
     AccountId = kz_call_event:account_id(JObj),
@@ -142,7 +142,7 @@ maybe_note_gaps(Gaps, JObj, State) ->
 %% kz_endpoint_recording stores the document on the same RECORD_STOP, maybe on another node.
 %% Wait for it rather than create it: it isn't stored over a document that already exists.
 -spec note_gaps(kz_term:ne_binary(), kz_term:api_ne_binary(), kz_json:objects(), non_neg_integer(), state()) ->
-                       {'noreply', state()} | {'stop', 'normal', state()}.
+          {'noreply', state()} | {'stop', 'normal', state()}.
 note_gaps(_Db, 'undefined', _Gaps, _Attempts, State) -> {'stop', 'normal', State};
 note_gaps(_Db, DocId, _Gaps, 0, State) ->
     lager:info("recording ~s was not stored in time to note its holds", [DocId]),
