@@ -42,7 +42,7 @@
 
 -ifdef(TEST).
 -export([leg_to_follow/3
-        ,add_hold_gap/4
+        ,file_gaps/4
         ,hold_gaps_json/1
         ]).
 -endif.
@@ -53,6 +53,7 @@
 -define(RECORDING_TIMER_EXPIRED, 'recording_timer_expired').
 -define(RECORDING_STOP_TIMER_EXPIRED, 'recording_stop_timer_expired').
 -define(RECORDING_STOP_TIMER_EXPIRED_MS, 30 * ?MILLISECONDS_IN_SECOND).
+-define(HOLD_GAP_TOLERANCE_MS, ?MILLISECONDS_IN_SECOND).
 
 -type media_directory() :: file:filename_all().
 -type media_name() :: file:filename_all().
@@ -89,6 +90,7 @@
                ,followed_legs = []        :: kz_term:ne_binaries()
                ,record_started_at         :: integer() | 'undefined'
                ,hold_since                :: integer() | 'undefined'
+               ,holds = []                :: [{integer(), integer()}]
                ,hold_gaps = []            :: [hold_gap()]
                }).
 -type state() :: #state{}.
@@ -316,7 +318,8 @@ handle_cast({'bridged', CallId, OtherLeg}, #state{followed_legs=[Leg | _]}=State
 
 handle_cast({'replaced', CallId, ReplacedBy}, #state{followed_legs=[CallId | Followed]}=State)
   when is_binary(ReplacedBy) ->
-    {'noreply', State#state{followed_legs=[ReplacedBy | Followed]}};
+    State1 = end_hold(now_ms(), State),
+    {'noreply', State1#state{followed_legs=[ReplacedBy | Followed]}};
 handle_cast({'replaced', _CallId, _ReplacedBy}, State) ->
     {'noreply', State};
 
@@ -367,7 +370,11 @@ handle_cast({'record_stop', {_, MediaName}=Media, FS, EventJObj},
                   ,timer_ref=TRef
                   }=State) ->
     lager:debug("received record_stop, storing recording ~s", [MediaName]),
-    #state{hold_gaps=HoldGaps} = end_hold(now_ms(), State),
+    StopAt = now_ms(),
+    #state{holds=Holds
+          ,record_started_at=StartedAt
+          } = end_hold(StopAt, State),
+    HoldGaps = file_gaps(Holds, StopAt, StartedAt, kz_call_event:recording_length(EventJObj)),
     Call1 = kapps_call:kvs_store(<<"FreeSwitch-Node">>, FS, Call),
     Call2 = kapps_call:set_switch_nodename(FS, Call1),
     gen_server:cast(self(), 'store_recording'),
@@ -859,24 +866,44 @@ follow_leg(Leg, #state{followed_legs=Followed}=State) ->
                 }.
 
 %% FreeSWITCH writes nothing while the recorded leg is held, so the file is
-%% shorter than the call by each hold. Note where each gap falls in the file.
+%% shorter than the call by each hold.
 -spec end_hold(integer(), state()) -> state().
 end_hold(_At, #state{hold_since='undefined'}=State) -> State;
 end_hold(_At, #state{record_started_at='undefined'}=State) ->
     State#state{hold_since='undefined'};
 end_hold(At, #state{hold_since=Since
                    ,record_started_at=StartedAt
-                   ,hold_gaps=Gaps
+                   ,holds=Holds
                    }=State) ->
+    From = max(Since, StartedAt),
     State#state{hold_since='undefined'
-               ,hold_gaps=add_hold_gap(max(Since, StartedAt), At, StartedAt, Gaps)
+               ,holds=[{From, At} || At > From] ++ Holds
                }.
 
--spec add_hold_gap(integer(), integer(), integer(), [hold_gap()]) -> [hold_gap()].
-add_hold_gap(From, To, _StartedAt, Gaps) when To =< From -> Gaps;
-add_hold_gap(From, To, StartedAt, Gaps) ->
-    Held = lists:sum([Length || {_, Length} <- Gaps]),
-    Gaps ++ [{From - StartedAt - Held, To - From}].
+%% Where each hold falls in the file, measured back from its end, so it holds however late
+%% FreeSWITCH started writing (a recording started before answer, say). If the file plus the
+%% holds is longer than the time since the recording started, the endpoint kept sending audio
+%% while held and the holds aren't gaps: none are kept.
+-spec file_gaps([{integer(), integer()}], integer(), kz_term:api_integer(), kz_term:api_integer()) -> [hold_gap()].
+file_gaps([], _StopAt, _StartedAt, _Length) -> [];
+file_gaps(Holds, StopAt, StartedAt, Length)
+  when is_integer(StartedAt), is_integer(Length) ->
+    Held = lists:sum([To - From || {From, To} <- Holds]),
+    Elapsed = StopAt - StartedAt,
+    case Length + Held =< Elapsed + ?HOLD_GAP_TOLERANCE_MS of
+        'true' -> file_gaps(Holds, StopAt, Length, 0, []);
+        'false' ->
+            lager:info("not noting holds: recording is ~b ms, held ~b ms, ~b ms since it started"
+                      ,[Length, Held, Elapsed]
+                      ),
+            []
+    end;
+file_gaps(_Holds, _StopAt, _StartedAt, _Length) -> [].
+
+file_gaps([], _StopAt, _Length, _HeldAfter, Gaps) -> Gaps;
+file_gaps([{From, To} | Earlier], StopAt, Length, HeldAfter, Gaps) ->
+    Offset = max(0, Length - (StopAt - To - HeldAfter)),
+    file_gaps(Earlier, StopAt, Length, HeldAfter + To - From, [{Offset, To - From} | Gaps]).
 
 -spec hold_gaps_json([hold_gap()]) -> kz_term:api_objects().
 hold_gaps_json([]) -> 'undefined';
