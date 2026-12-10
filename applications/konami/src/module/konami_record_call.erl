@@ -21,7 +21,7 @@
         ]).
 
 -ifdef(TEST).
--export([media_name/1, decode/1]).
+-export([media_name/1, decode/1, skip_notice/2]).
 -endif.
 
 -include("konami.hrl").
@@ -246,6 +246,40 @@ announce_start(Call) ->
 %% unbridged case, rather than risking a broken announcement either way.
 -spec announce(kz_term:ne_binary(), kapps_call:call()) -> 'ok'.
 announce(PromptId, Call) ->
+    Setting = recording_notice(kapps_call:account_id(Call)),
+    Inbound = is_inbound(Call),
+    case skip_notice(Setting, Inbound) of
+        'true' ->
+            lager:info("skipping ~s on ~s: account ~s has the recording notice ~s (inbound: ~s)"
+                      ,[PromptId, kapps_call:call_id_direct(Call), kapps_call:account_id(Call), Setting, Inbound]
+                      );
+        'false' -> play_notice(PromptId, Call)
+    end.
+
+%% The account's `recording_notice': absent plays the notice on every call, `off' on none, and
+%% `inbound_only' only on calls that came in from outside.
+-spec skip_notice(kz_term:api_ne_binary(), boolean()) -> boolean().
+skip_notice(<<"off">>, _Inbound) -> 'true';
+skip_notice(<<"inbound_only">>, Inbound) -> not Inbound;
+skip_notice(_Setting, _Inbound) -> 'false'.
+
+-spec recording_notice(kz_term:api_ne_binary()) -> kz_term:api_ne_binary().
+recording_notice('undefined') -> 'undefined';
+recording_notice(AccountId) ->
+    case kzd_accounts:fetch(AccountId) of
+        {'ok', Account} -> kz_json:get_ne_binary_value(<<"recording_notice">>, Account);
+        {'error', _Reason} ->
+            lager:debug("unable to read account ~s, playing the recording notice: ~p", [AccountId, _Reason]),
+            'undefined'
+    end.
+
+%% A call that came in from outside (a carrier) carries its inception on every leg.
+-spec is_inbound(kapps_call:call()) -> boolean().
+is_inbound(Call) ->
+    kapps_call:inception(Call) =/= 'undefined'.
+
+-spec play_notice(kz_term:ne_binary(), kapps_call:call()) -> 'ok'.
+play_notice(PromptId, Call) ->
     Media = kz_media_util:get_prompt(PromptId, kapps_call:language(Call), kapps_call:account_id(Call)),
     PlayCommand = kapps_call_command:play_command(Media, ?ANY_DIGIT, <<"Both">>, Call),
     kapps_call_command:send_command(kz_json:set_value(<<"Insert-At">>, <<"now">>, PlayCommand), Call).
