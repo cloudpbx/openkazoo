@@ -17,3 +17,13 @@ decode_test_() ->
     ,?_assertEqual(<<"100%">>, konami_record_call:decode(<<"100%">>))
     ,?_assertEqual(<<"a b/c">>, konami_record_call:decode(<<"a+b%2Fc">>))
     ].
+
+skip_notice_test_() ->
+    [?_assertNot(konami_record_call:skip_notice('undefined', 'false'))
+    ,?_assertNot(konami_record_call:skip_notice('undefined', 'true'))
+    ,?_assert(konami_record_call:skip_notice(<<"off">>, 'false'))
+    ,?_assert(konami_record_call:skip_notice(<<"off">>, 'true'))
+    ,?_assert(konami_record_call:skip_notice(<<"inbound_only">>, 'false'))
+    ,?_assertNot(konami_record_call:skip_notice(<<"inbound_only">>, 'true'))
+    ,?_assertNot(konami_record_call:skip_notice(<<"unknown">>, 'false'))
+    ].
