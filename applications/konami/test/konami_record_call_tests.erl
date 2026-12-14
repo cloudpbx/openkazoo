@@ -21,6 +21,8 @@ decode_test_() ->
 skip_notice_test_() ->
     [?_assertNot(konami_record_call:skip_notice('undefined', 'false'))
     ,?_assertNot(konami_record_call:skip_notice('undefined', 'true'))
+    ,?_assertNot(konami_record_call:skip_notice(<<"all_calls">>, 'false'))
+    ,?_assertNot(konami_record_call:skip_notice(<<"all_calls">>, 'true'))
     ,?_assert(konami_record_call:skip_notice(<<"off">>, 'false'))
     ,?_assert(konami_record_call:skip_notice(<<"off">>, 'true'))
     ,?_assert(konami_record_call:skip_notice(<<"inbound_only">>, 'false'))

@@ -256,9 +256,10 @@ announce(PromptId, Call) ->
         'false' -> play_notice(PromptId, Call)
     end.
 
-%% The account's `recording_notice': absent plays the notice on every call, `off' on none, and
-%% `inbound_only' only on calls that came in from outside.
+%% The account's `recording_notice': `all_calls' plays the notice on every call, `off' on none, and
+%% `inbound_only' only on calls that came in from outside. Anything else plays it on every call.
 -spec skip_notice(kz_term:api_ne_binary(), boolean()) -> boolean().
+skip_notice(<<"all_calls">>, _Inbound) -> 'false';
 skip_notice(<<"off">>, _Inbound) -> 'true';
 skip_notice(<<"inbound_only">>, Inbound) -> not Inbound;
 skip_notice(_Setting, _Inbound) -> 'false'.
