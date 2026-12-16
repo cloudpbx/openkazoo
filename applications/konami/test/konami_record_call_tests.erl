@@ -81,7 +81,7 @@ record_call_test_() ->
     }.
 
 setup() ->
-    meck:new('konami_event_listener', ['non_strict']),
+    meck:new('konami_event_listener'),
     meck:expect('konami_event_listener', 'fsms_for_callid', fun(_CallId) -> [] end),
     meck:expect('konami_event_listener', 'mark_announced', fun(_CallId) -> 'ok' end),
     meck:new('kz_media_util', ['passthrough']),

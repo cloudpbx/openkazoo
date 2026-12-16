@@ -72,14 +72,14 @@ on_demand_recording(Data, Call, <<"start">>) ->
     case not_recording(Call) of
         'true' -> handle_recording(Data, Call, <<"start">>);
         'false' ->
-            announce_start(Data, Call),
+            maybe_announce_start(announces(Data), Call),
             Call
     end;
 on_demand_recording(Data, Call, <<"stop">>) ->
     Started = live_recorders(Call),
     stop_started(Started, Call),
     case Started =/= [] orelse running(Call) =/= [] of
-        'true' -> announce_stop(Data, Call);
+        'true' -> maybe_announce_stop(announces(Data), Call);
         'false' -> lager:debug("nothing was recording, on-demand stop without an announcement")
     end,
     track(Call, []).
@@ -114,7 +114,7 @@ handle_recording(Data, Call, <<"start">>) ->
             Call;
         'true' ->
             lager:debug("starting recording, see you on the other side"),
-            announce_start(Data, Call),
+            maybe_announce_start(announces(Data), Call),
             kapps_call:start_recording(Data, track(Call, []))
     end;
 handle_recording(Data, Call, <<"stop">>) ->
@@ -126,7 +126,7 @@ handle_recording(Data, Call, <<"stop">>) ->
     case Known orelse stopped_any(Legs) of
         'true' ->
             lager:debug("sent command to stop recording call"),
-            announce_stop(Data, Call1);
+            maybe_announce_stop(announces(Data), Call1);
         'false' ->
             lager:debug("nothing was recording, stopping without an announcement")
     end,
@@ -233,21 +233,16 @@ announce_start(Call) ->
 
 %% With "announce":false the caller plays its own notice. The start still counts as announced, so
 %% a phone that announces its own recordings doesn't play one either.
--spec announce_start(kz_json:object(), kapps_call:call()) -> 'ok'.
-announce_start(Data, Call) ->
-    case announces(Data) of
-        'true' -> announce_start(Call);
-        'false' ->
-            lager:debug("starting without the notice, the caller plays its own"),
-            mark_announced(Call)
-    end.
+-spec maybe_announce_start(boolean(), kapps_call:call()) -> 'ok'.
+maybe_announce_start('true', Call) -> announce_start(Call);
+maybe_announce_start('false', Call) ->
+    lager:debug("starting without the notice, the caller plays its own"),
+    mark_announced(Call).
 
--spec announce_stop(kz_json:object(), kapps_call:call()) -> 'ok'.
-announce_stop(Data, Call) ->
-    case announces(Data) of
-        'true' -> announce(<<"recording-stop">>, Call);
-        'false' -> lager:debug("stopping without the notice, the caller plays its own")
-    end.
+-spec maybe_announce_stop(boolean(), kapps_call:call()) -> 'ok'.
+maybe_announce_stop('true', Call) -> announce(<<"recording-stop">>, Call);
+maybe_announce_stop('false', _Call) ->
+    lager:debug("stopping without the notice, the caller plays its own").
 
 %% Only an explicit false turns the notice off, so a request without the key announces as before.
 -spec announces(kz_json:object()) -> boolean().
