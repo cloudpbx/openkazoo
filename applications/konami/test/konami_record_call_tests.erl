@@ -18,6 +18,18 @@ decode_test_() ->
     ,?_assertEqual(<<"a b/c">>, konami_record_call:decode(<<"a+b%2Fc">>))
     ].
 
+skip_notice_test_() ->
+    [?_assertNot(konami_record_call:skip_notice('undefined', 'false'))
+    ,?_assertNot(konami_record_call:skip_notice('undefined', 'true'))
+    ,?_assertNot(konami_record_call:skip_notice(<<"all_calls">>, 'false'))
+    ,?_assertNot(konami_record_call:skip_notice(<<"all_calls">>, 'true'))
+    ,?_assert(konami_record_call:skip_notice(<<"off">>, 'false'))
+    ,?_assert(konami_record_call:skip_notice(<<"off">>, 'true'))
+    ,?_assert(konami_record_call:skip_notice(<<"inbound_only">>, 'false'))
+    ,?_assertNot(konami_record_call:skip_notice(<<"inbound_only">>, 'true'))
+    ,?_assertNot(konami_record_call:skip_notice(<<"unknown">>, 'false'))
+    ].
+
 %% A call as Kazoo builds it from a real route request, with nothing sent to FreeSWITCH.
 record_call_test_() ->
     {'foreach'
@@ -94,7 +106,10 @@ setup() ->
     meck:expect('kapps_call_command', 'stop_record_call', fun(_Props, _Call) -> 'ok' end),
     meck:expect('kapps_call_command', 'set', fun(_Channel, _Call, _Call2) -> 'ok' end),
     meck:new('kapps_call', ['passthrough']),
-    meck:expect('kapps_call', 'start_recording', fun(_Data, Call) -> Call end).
+    meck:expect('kapps_call', 'start_recording', fun(_Data, Call) -> Call end),
+    %% The account's recording_notice (applied inside announce/2): none set, so the notice plays.
+    meck:new('kzd_accounts', ['passthrough']),
+    meck:expect('kzd_accounts', 'fetch', fun(_AccountId) -> {'error', 'not_found'} end).
 
 handle(Props, Call) ->
     konami_record_call:handle(kz_json:from_list(Props), Call).
