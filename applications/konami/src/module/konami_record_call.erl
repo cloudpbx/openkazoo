@@ -8,6 +8,7 @@
 %%%   ,"url":"http://server.com/path/to/dump/file" // what URL to PUT the file to
 %%%   ,"on_demand":true // announce and mark the press; Kazoo's recording is left alone, except one this started
 %%%   ,"mark":true // start or stop as usual, and also mark the press
+%%%   ,"announce":false // start or stop without the notice, for a caller that plays its own
 %%% }
 %%%
 %%% @author James Aimonetti
@@ -71,14 +72,14 @@ on_demand_recording(Data, Call, <<"start">>) ->
     case not_recording(Call) of
         'true' -> handle_recording(Data, Call, <<"start">>);
         'false' ->
-            announce_start(Call),
+            maybe_announce_start(announces(Data), Call),
             Call
     end;
-on_demand_recording(_Data, Call, <<"stop">>) ->
+on_demand_recording(Data, Call, <<"stop">>) ->
     Started = live_recorders(Call),
     stop_started(Started, Call),
     case Started =/= [] orelse running(Call) =/= [] of
-        'true' -> announce(<<"recording-stop">>, Call);
+        'true' -> maybe_announce_stop(announces(Data), Call);
         'false' -> lager:debug("nothing was recording, on-demand stop without an announcement")
     end,
     track(Call, []).
@@ -113,10 +114,10 @@ handle_recording(Data, Call, <<"start">>) ->
             Call;
         'true' ->
             lager:debug("starting recording, see you on the other side"),
-            announce_start(Call),
+            maybe_announce_start(announces(Data), Call),
             kapps_call:start_recording(Data, track(Call, []))
     end;
-handle_recording(_Data, Call, <<"stop">>) ->
+handle_recording(Data, Call, <<"stop">>) ->
     Legs = legs(Call),
     Known = running(Call) =/= [] orelse live_recorders(Call) =/= [],
     _ = Known orelse listen_for_stops(Legs),
@@ -125,7 +126,7 @@ handle_recording(_Data, Call, <<"stop">>) ->
     case Known orelse stopped_any(Legs) of
         'true' ->
             lager:debug("sent command to stop recording call"),
-            announce(<<"recording-stop">>, Call1);
+            maybe_announce_stop(announces(Data), Call1);
         'false' ->
             lager:debug("nothing was recording, stopping without an announcement")
     end,
@@ -225,14 +226,36 @@ is_live(Pid) ->
 track(Call, Recorders) ->
     kapps_call:set_recordings(queue:from_list(Recorders), Call).
 
-%% The call's statems are told first, so a phone that announces its own recordings doesn't
-%% announce this one again when it starts.
 -spec announce_start(kapps_call:call()) -> 'ok'.
 announce_start(Call) ->
+    mark_announced(Call),
+    announce(<<"recording-start">>, Call).
+
+%% With "announce":false the caller plays its own notice. The start still counts as announced, so
+%% a phone that announces its own recordings doesn't play one either.
+-spec maybe_announce_start(boolean(), kapps_call:call()) -> 'ok'.
+maybe_announce_start('true', Call) -> announce_start(Call);
+maybe_announce_start('false', Call) ->
+    lager:debug("starting without the notice, the caller plays its own"),
+    mark_announced(Call).
+
+-spec maybe_announce_stop(boolean(), kapps_call:call()) -> 'ok'.
+maybe_announce_stop('true', Call) -> announce(<<"recording-stop">>, Call);
+maybe_announce_stop('false', _Call) ->
+    lager:debug("stopping without the notice, the caller plays its own").
+
+%% Only an explicit false turns the notice off, so a request without the key announces as before.
+-spec announces(kz_json:object()) -> boolean().
+announces(Data) ->
+    not kz_json:is_false(<<"announce">>, Data).
+
+%% The call's statems are told first, so a phone that announces its own recordings doesn't
+%% announce this one again when it starts.
+-spec mark_announced(kapps_call:call()) -> 'ok'.
+mark_announced(Call) ->
     FSMs = lists:usort(lists:flatmap(fun konami_event_listener:fsms_for_callid/1, legs(Call))),
     lists:foreach(fun konami_code_statem:recording_announced/1, FSMs),
-    konami_event_listener:mark_announced(kapps_call:call_id_direct(Call)),
-    announce(<<"recording-start">>, Call).
+    konami_event_listener:mark_announced(kapps_call:call_id_direct(Call)).
 
 %% `Leg: "Both"' reaches both parties in one command when ecallmgr's
 %% `is_bridged/1' is true at the moment the command runs (the common

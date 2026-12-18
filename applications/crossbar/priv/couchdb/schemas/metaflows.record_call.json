@@ -15,6 +15,11 @@
             ],
             "type": "string"
         },
+        "announce": {
+            "default": true,
+            "description": "Whether to play the recording notice on start and stop; false for a caller that plays its own",
+            "type": "boolean"
+        },
         "dtmf_leg": {
             "description": "leg to listen for DTMF",
             "type": "string"

@@ -11,6 +11,7 @@ Start a call recording
 Key | Description | Type | Default | Required
 --- | ----------- | ---- | ------- | --------
 `action` | Whether to start/stop the recording | `string('start' | 'stop' | 'toggle')` | `toggle` | `false`
+`announce` | Whether to play the recording notice on start and stop; false for a caller that plays its own | `boolean()` | `true` | `false`
 `format` | What format to store the recording | `string('mp3' | 'wav')` |   | `false`
 `label` | Add a custom label to the recording | `string()` |   | `false`
 `media_name` | Name of the recording file | `string()` |   | `false`
