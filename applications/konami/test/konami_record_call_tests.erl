@@ -29,3 +29,32 @@ skip_notice_test_() ->
     ,?_assertNot(konami_record_call:skip_notice(<<"inbound_only">>, 'true'))
     ,?_assertNot(konami_record_call:skip_notice(<<"unknown">>, 'false'))
     ].
+
+is_announced_test_() ->
+    Call = kapps_call:new(),
+    [?_assertNot(konami_record_call:is_announced(Call))
+    ,?_assert(konami_record_call:is_announced(kapps_call:set_custom_channel_vars([{<<"Recording-Announced">>, <<"true">>}], Call)))
+    ].
+
+is_announced_event_test_() ->
+    Event = fun(CCVs) -> kz_json:from_list([{<<"Custom-Channel-Vars">>, kz_json:from_list(CCVs)}]) end,
+    [?_assert(konami_record_call:is_announced_event(Event([{<<"Recording-Announced">>, <<"true">>}])))
+    ,?_assertNot(konami_record_call:is_announced_event(Event([])))
+    ,?_assertNot(konami_record_call:is_announced_event(kz_json:new()))
+    ].
+
+claim_announcement_test_() ->
+    {'setup'
+    ,fun() -> ets:new('konami_announced', ['named_table', 'public', 'set']) end
+    ,fun ets:delete/1
+    ,fun(_) ->
+             [?_assert(konami_event_listener:claim_announcement([<<"A">>, <<"B">>, 'undefined']))
+             ,?_assertNot(konami_event_listener:claim_announcement([<<"B">>, <<"C">>]))
+             ,?_assert(konami_event_listener:claim_announcement([<<"C">>]))
+             ,?_assertEqual('ok', konami_event_listener:mark_announced([<<"D">>, 'undefined']))
+             ,?_assertNot(konami_event_listener:claim_announcement([<<"D">>]))
+             ,?_assertNot(konami_event_listener:release_announcement([<<"A">>, <<"B">>, 'undefined']))
+             ,?_assert(konami_event_listener:claim_announcement([<<"A">>, <<"B">>]))
+             ]
+     end
+    }.

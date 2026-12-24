@@ -17,6 +17,8 @@
 
 -export([handle/2
         ,announce_start/1
+        ,is_announced/1
+        ,is_announced_event/1
         ,number_builder/1
         ]).
 
@@ -30,6 +32,9 @@
 %% Each on-demand press is a channel variable of its own (Record-On-Demand-<ms> = start | stop), so
 %% the leg's CDR lists every press and none has to be read back to append another.
 -define(ON_DEMAND_PREFIX, <<"Record-On-Demand-">>).
+%% Set on each leg once the call's notice is played. It stays on a
+%% leg through a transfer, so the statem the transfer starts, on any node, sees it on its call.
+-define(ANNOUNCED_CCV, <<"Recording-Announced">>).
 
 -spec handle(kz_json:object(), kapps_call:call()) ->
           {'continue', kapps_call:call()}.
@@ -71,7 +76,7 @@ on_demand_recording(Data, Call, <<"start">>) ->
     case not_recording(Call) of
         'true' -> handle_recording(Data, Call, <<"start">>);
         'false' ->
-            announce_start(Call),
+            _ = announce_start(Call),
             Call
     end;
 on_demand_recording(_Data, Call, <<"stop">>) ->
@@ -113,7 +118,7 @@ handle_recording(Data, Call, <<"start">>) ->
             Call;
         'true' ->
             lager:debug("starting recording, see you on the other side"),
-            announce_start(Call),
+            _ = announce_start(Call),
             kapps_call:start_recording(Data, track(Call, []))
     end;
 handle_recording(_Data, Call, <<"stop">>) ->
@@ -226,13 +231,32 @@ track(Call, Recorders) ->
     kapps_call:set_recordings(queue:from_list(Recorders), Call).
 
 %% The call's statems are told first, so a phone that announces its own recordings doesn't
-%% announce this one again when it starts.
--spec announce_start(kapps_call:call()) -> 'ok'.
+%% announce this one again when it starts. A notice the account skips marks nothing.
+-spec announce_start(kapps_call:call()) -> boolean().
 announce_start(Call) ->
-    FSMs = lists:usort(lists:flatmap(fun konami_event_listener:fsms_for_callid/1, legs(Call))),
-    lists:foreach(fun konami_code_statem:recording_announced/1, FSMs),
-    konami_event_listener:mark_announced(kapps_call:call_id_direct(Call)),
-    announce(<<"recording-start">>, Call).
+    PromptId = <<"recording-start">>,
+    case skip_announcement(PromptId, Call) of
+        'true' -> 'false';
+        'false' ->
+            FSMs = lists:usort(lists:flatmap(fun konami_event_listener:fsms_for_callid/1, legs(Call))),
+            lists:foreach(fun konami_code_statem:recording_announced/1, FSMs),
+            konami_event_listener:mark_announced(legs(Call)),
+            lists:foreach(fun(Leg) -> mark_leg_announced(Leg, Call) end, legs(Call)),
+            play_notice(PromptId, Call),
+            'true'
+    end.
+
+-spec mark_leg_announced(kz_term:ne_binary(), kapps_call:call()) -> 'ok'.
+mark_leg_announced(Leg, Call) ->
+    kapps_call_command:set(kz_json:from_list([{?ANNOUNCED_CCV, <<"true">>}]), 'undefined', kapps_call:set_call_id(Leg, Call)).
+
+-spec is_announced(kapps_call:call()) -> boolean().
+is_announced(Call) ->
+    kz_term:is_true(kapps_call:custom_channel_var(?ANNOUNCED_CCV, Call)).
+
+-spec is_announced_event(kz_json:object()) -> boolean().
+is_announced_event(Evt) ->
+    kz_json:is_true([<<"Custom-Channel-Vars">>, ?ANNOUNCED_CCV], Evt).
 
 %% `Leg: "Both"' reaches both parties in one command when ecallmgr's
 %% `is_bridged/1' is true at the moment the command runs (the common
@@ -246,15 +270,21 @@ announce_start(Call) ->
 %% unbridged case, rather than risking a broken announcement either way.
 -spec announce(kz_term:ne_binary(), kapps_call:call()) -> 'ok'.
 announce(PromptId, Call) ->
-    Setting = recording_notice(kapps_call:account_id(Call)),
-    Inbound = is_inbound(Call),
-    case skip_notice(Setting, Inbound) of
-        'true' ->
-            lager:info("skipping ~s on ~s: account ~s has the recording notice ~s (inbound: ~s)"
-                      ,[PromptId, kapps_call:call_id_direct(Call), kapps_call:account_id(Call), Setting, Inbound]
-                      );
+    case skip_announcement(PromptId, Call) of
+        'true' -> 'ok';
         'false' -> play_notice(PromptId, Call)
     end.
+
+-spec skip_announcement(kz_term:ne_binary(), kapps_call:call()) -> boolean().
+skip_announcement(PromptId, Call) ->
+    Setting = recording_notice(kapps_call:account_id(Call)),
+    Inbound = is_inbound(Call),
+    Skip = skip_notice(Setting, Inbound),
+    _ = Skip
+        andalso lager:info("skipping ~s on ~s: account ~s has the recording notice ~s (inbound: ~s)"
+                          ,[PromptId, kapps_call:call_id_direct(Call), kapps_call:account_id(Call), Setting, Inbound]
+                          ),
+    Skip.
 
 %% The account's `recording_notice': `all_calls' plays the notice on every call, `off' on none, and
 %% `inbound_only' only on calls that came in from outside. Anything else plays it on every call.
