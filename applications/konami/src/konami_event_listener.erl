@@ -21,7 +21,8 @@
 
         ,fsms/0, fsms_for_callid/1, metaflows/0
         ,recordings_on/1
-        ,claim_announcement/1, mark_announced/1
+        ,claim_announcement/1, mark_announced/1, release_announcement/1
+        ,add_notice_binding/1
         ]).
 
 -export([init/1
@@ -88,6 +89,9 @@
 -define(ANNOUNCED, 'konami_announced').
 %% A leg can outlive the statems that bound it (a transfer), so its row is kept a while for the next one.
 -define(ANNOUNCED_TTL_S, 4 * ?SECONDS_IN_HOUR).
+
+%% A notice played from another node marks the leg, which the leg's next execute event carries.
+-define(NOTICE_EVENTS, [<<"CHANNEL_EXECUTE">>]).
 
 -define(DYN_BINDINGS(CallId), 'call', [{'restrict_to', ?TRACKED_CALL_EVENTS}
                                       ,{'callid', CallId}
@@ -180,6 +184,11 @@ add_call_binding(Call, Events) ->
     catch gproc:reg(?KONAMI_REG({'pid', kapps_call:account_id(Call)})),
     add_call_binding(kapps_call:call_id_direct(Call), Events).
 
+-spec add_notice_binding(kz_term:api_ne_binary()) -> 'ok'.
+add_notice_binding('undefined') -> 'ok';
+add_notice_binding(CallId) ->
+    gen_listener:b_add_binding(?SERVER, ?DYN_BINDINGS(CallId, ?NOTICE_EVENTS)).
+
 -spec rm_call_binding(kz_term:api_ne_binary() | kapps_call:call()) -> 'ok'.
 rm_call_binding('undefined') -> 'ok';
 rm_call_binding(CallId) ->
@@ -222,7 +231,7 @@ call_has_listeners(CallId) ->
 
 -spec really_remove_call_bindings(kz_term:ne_binary()) -> 'ok'.
 really_remove_call_bindings(CallId) ->
-    really_remove_call_bindings(CallId, ?TRACKED_CALL_EVENTS).
+    really_remove_call_bindings(CallId, ?TRACKED_CALL_EVENTS ++ ?NOTICE_EVENTS).
 
 -spec really_remove_call_bindings(kz_term:ne_binary(), kz_term:ne_binaries()) -> 'ok'.
 really_remove_call_bindings(CallId, Events) ->
@@ -278,6 +287,11 @@ claim_announcement(CallIds) ->
 mark_announced(CallIds) ->
     'true' = ets:insert(?ANNOUNCED, announced_rows(CallIds)),
     'ok'.
+
+-spec release_announcement(kz_term:api_binaries()) -> 'false'.
+release_announcement(CallIds) ->
+    lists:foreach(fun(CallId) -> ets:delete(?ANNOUNCED, CallId) end, [CallId || CallId <- CallIds, is_binary(CallId)]),
+    'false'.
 
 -spec announced_rows(kz_term:api_binaries()) -> [{kz_term:ne_binary(), integer()}].
 announced_rows(CallIds) ->

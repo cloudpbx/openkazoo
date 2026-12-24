@@ -61,7 +61,10 @@
 
                ,announce_on_answer = 'false' :: boolean()
                ,announced = 'false' :: boolean()
+               ,callee_endpoint :: kz_term:api_binary()
                ,callee_announces = 'false' :: boolean()
+               ,callee_recorded = [] :: kz_term:ne_binaries()
+               ,notice_timer :: {reference(), kz_term:ne_binary()} | 'undefined'
                }).
 -type recording_ref() :: {kz_term:ne_binary(), pid()}.
 -type state() :: #state{}.
@@ -135,6 +138,8 @@ init({Call, JObj}) ->
     kapps_call:put_callid(Call),
 
     maybe_add_call_event_bindings(Call, ListenOn),
+    _ = kz_json:is_true(<<"Announce-On-Answer">>, JObj)
+        andalso konami_event_listener:add_notice_binding(kapps_call:call_id_direct(Call)),
 
     lager:debug("starting Konami statem, listening on '~s'", [ListenOn]),
 
@@ -170,8 +175,8 @@ init({Call, JObj}) ->
 %%
 %% The two phones of a call between colleagues can be watched from different nodes, which can't see
 %% each other's claims, so the caller's phone leaves the notice to a callee's phone that announces.
--spec maybe_announce_recording(state(), kz_term:ne_binary(), kz_json:object()) ->
-          {state(), [gen_statem:action()]}.
+%% It waits for that notice, from a statem here or the mark on its leg, and announces if none comes.
+-spec maybe_announce_recording(state(), kz_term:ne_binary(), kz_json:object()) -> state().
 maybe_announce_recording(State, CallId, Evt) ->
     AuthorizingId = kz_call_event:authorizing_id(Evt),
     case is_own_leg(State, CallId, AuthorizingId) of
@@ -179,30 +184,88 @@ maybe_announce_recording(State, CallId, Evt) ->
         'true' when State#state.listen_on =:= 'a'
                     andalso State#state.callee_announces ->
             lager:debug("recording started on this phone's leg ~s, waiting for the callee's phone to announce it", [CallId]),
-            {State, [{{'timeout', 'callee_notice'}, ?CALLEE_NOTICE_WAIT_MS, CallId}]};
-        'true' -> {announce_own_recording(State, CallId), []}
+            arm_notice_timer(State, CallId);
+        'true' -> announce_own_recording(State, CallId)
     end.
 
--spec other_leg_recording(state(), kz_term:ne_binary(), kz_term:api_binary()) ->
-          {state(), [gen_statem:action()]}.
-other_leg_recording(#state{listen_on='a', callee_announces='true', call=Call}=State, CallId, AuthorizingId)
+-spec other_leg_recording(state(), kz_term:ne_binary(), kz_term:api_binary()) -> state().
+other_leg_recording(#state{listen_on='a', call=Call, callee_recorded=Recorded}=State, CallId, AuthorizingId)
   when is_binary(AuthorizingId) ->
     case AuthorizingId =:= kapps_call:authorizing_id(Call) of
-        'true' -> {State, []};
+        'true' -> State;
         'false' ->
-            lager:debug("recording started on the callee's leg ~s, its phone announces it", [CallId]),
-            {State#state{announced='true'}, [{{'timeout', 'callee_notice'}, 'infinity', 'undefined'}]}
+            lager:debug("recording started on ~s for endpoint ~s", [CallId, AuthorizingId]),
+            maybe_extend_notice_wait(State#state{callee_recorded=lists:usort([AuthorizingId | Recorded])})
     end;
 other_leg_recording(State, CallId, _AuthorizingId) ->
     lager:debug("recording started on ~s, not this phone's leg", [CallId]),
-    {State, []}.
+    State.
 
--spec callee_notice_timeout(kz_term:ne_binary(), atom(), state()) -> gen_statem:event_handler_result(atom()).
-callee_notice_timeout(_CallId, StateName, #state{announced='true'}=State) ->
-    {'next_state', StateName, State};
-callee_notice_timeout(CallId, StateName, State) ->
-    lager:debug("the callee's phone didn't start recording, so this phone announces it"),
-    {'next_state', StateName, announce_own_recording(State, CallId)}.
+-spec note_callee(state(), kz_term:api_binary()) -> state().
+note_callee(#state{listen_on='a', announce_on_answer='true', call=Call}=State, EndpointId)
+  when is_binary(EndpointId) ->
+    Announces = EndpointId =/= kapps_call:authorizing_id(Call)
+        andalso endpoint_announces(EndpointId, Call),
+    lager:debug("callee endpoint ~s answered, announces: ~s", [EndpointId, Announces]),
+    maybe_extend_notice_wait(State#state{callee_endpoint=EndpointId, callee_announces=Announces});
+note_callee(State, _EndpointId) ->
+    State.
+
+-spec callee_announcing(state()) -> boolean().
+callee_announcing(#state{callee_announces=Announces, callee_endpoint=EndpointId, callee_recorded=Recorded}) ->
+    Announces
+        andalso lists:member(EndpointId, Recorded).
+
+%% Once the callee's phone starts recording, its notice gets a full wait to arrive.
+-spec maybe_extend_notice_wait(state()) -> state().
+maybe_extend_notice_wait(#state{notice_timer={_Ref, Leg}}=State) ->
+    case callee_announcing(State) of
+        'true' ->
+            lager:debug("the callee's phone started recording, waiting for its notice"),
+            arm_notice_timer(State, Leg);
+        'false' -> State
+    end;
+maybe_extend_notice_wait(State) ->
+    State.
+
+-spec arm_notice_timer(state(), kz_term:ne_binary()) -> state().
+arm_notice_timer(State, Leg) ->
+    State1 = cancel_notice_timer(State),
+    State1#state{notice_timer={erlang:start_timer(?CALLEE_NOTICE_WAIT_MS, self(), 'callee_notice'), Leg}}.
+
+-spec cancel_notice_timer(state()) -> state().
+cancel_notice_timer(#state{notice_timer='undefined'}=State) ->
+    State;
+cancel_notice_timer(#state{notice_timer={Ref, _Leg}}=State) ->
+    _ = erlang:cancel_timer(Ref),
+    State#state{notice_timer='undefined'}.
+
+-spec callee_notice_timeout(reference(), atom(), state()) -> gen_statem:event_handler_result(atom()).
+callee_notice_timeout(Ref, StateName, #state{notice_timer={Ref, Leg}}=State) ->
+    State1 = State#state{notice_timer='undefined'},
+    case State1#state.announced of
+        'true' -> {'next_state', StateName, State1};
+        'false' ->
+            lager:debug("no notice from the callee's phone, so this phone announces it"),
+            {'next_state', StateName, announce_own_recording(State1, Leg)}
+    end;
+callee_notice_timeout(_Ref, StateName, State) ->
+    {'next_state', StateName, State}.
+
+-spec maybe_seen_notice(state(), kz_json:object()) -> state().
+maybe_seen_notice(#state{announced='false'}=State, Evt) ->
+    case konami_record_call:is_announced_event(Evt) of
+        'true' ->
+            lager:debug("the call's notice played on ~s", [kz_call_event:call_id(Evt)]),
+            notice_played(State);
+        'false' -> State
+    end;
+maybe_seen_notice(State, _Evt) ->
+    State.
+
+-spec notice_played(state()) -> state().
+notice_played(State) ->
+    (cancel_notice_timer(State))#state{announced='true'}.
 
 -spec announce_own_recording(state(), kz_term:ne_binary()) -> state().
 announce_own_recording(#state{call=Call}=State, CallId) ->
@@ -213,18 +276,20 @@ announce_own_recording(#state{call=Call}=State, CallId) ->
             konami_event_listener:mark_announced(Legs);
         'false' ->
             _ = konami_event_listener:claim_announcement(Legs)
-                andalso announce_recording(Call, CallId)
+                andalso announce_recording(Call, CallId, Legs)
     end,
-    State#state{announced='true'}.
+    notice_played(State).
 
 -spec announce_legs(state(), kz_term:ne_binary()) -> kz_term:api_binaries().
 announce_legs(#state{call_id=CallId, other_leg=OtherLeg}, Leg) ->
     [CallId, OtherLeg, Leg].
 
--spec announce_recording(kapps_call:call(), kz_term:ne_binary()) -> 'ok'.
-announce_recording(Call, CallId) ->
+%% A notice the account skips leaves the legs unmarked, so a later phone on the call still decides.
+-spec announce_recording(kapps_call:call(), kz_term:ne_binary(), kz_term:api_binaries()) -> boolean().
+announce_recording(Call, CallId, Legs) ->
     lager:debug("recording started on this phone's leg ~s, announcing it", [CallId]),
-    konami_record_call:announce_start(Call).
+    konami_record_call:announce_start(Call)
+        orelse konami_event_listener:release_announcement(Legs).
 
 -spec is_own_leg(state(), kz_term:ne_binary(), kz_term:api_binary()) -> boolean().
 is_own_leg(#state{listen_on='a', call_id=CallId}, CallId, _AuthorizingId) -> 'true';
@@ -289,8 +354,8 @@ unarmed('cast', {'dtmf', _CallId, _DTMF}, #state{call_id=_Id
     {'next_state', 'unarmed', State};
 unarmed('cast', Evt, State) ->
     handle_event(Evt, ?FUNCTION_NAME, State);
-unarmed({'timeout', 'callee_notice'}, CallId, State) ->
-    callee_notice_timeout(CallId, ?FUNCTION_NAME, State);
+unarmed('info', {'timeout', Ref, 'callee_notice'}, State) ->
+    callee_notice_timeout(Ref, ?FUNCTION_NAME, State);
 unarmed('info', _, State) ->
     {'next_state', ?FUNCTION_NAME, State}.
 
@@ -305,8 +370,8 @@ armed('cast', {'dtmf', CallId, DTMF}, #state{other_leg=CallId
     {'next_state', 'armed', add_bleg_dtmf(State, DTMF)};
 armed('cast', Evt, State) ->
     handle_event(Evt, ?FUNCTION_NAME, State);
-armed({'timeout', 'callee_notice'}, CallId, State) ->
-    callee_notice_timeout(CallId, ?FUNCTION_NAME, State);
+armed('info', {'timeout', Ref, 'callee_notice'}, State) ->
+    callee_notice_timeout(Ref, ?FUNCTION_NAME, State);
 armed('info', {'timeout', Ref, 'digit_timeout'}, #state{a_digit_timeout_ref = Ref
                                                        ,call_id=_CallId
                                                        }=State) ->
@@ -355,7 +420,13 @@ handle_event({'recordings', Metaflow, Added, Removed}, StateName, #state{call=Ca
 handle_event({'hand_over', Newer, ControlQueue, StartedAt, CallId, ListenOn}, _StateName, State) ->
     maybe_hand_over(Newer, ControlQueue, StartedAt, CallId, ListenOn, State);
 handle_event('recording_announced', StateName, State) ->
-    {'next_state', StateName, State#state{announced='true'}};
+    {'next_state', StateName, notice_played(State)};
+handle_event('notice_pending', StateName, #state{announced='false', call_id=CallId}=State)
+  when is_binary(CallId) ->
+    lager:debug("took over a notice still pending on ~s", [CallId]),
+    {'next_state', StateName, arm_notice_timer(State, CallId)};
+handle_event(?EVENT(_CallId, <<"CHANNEL_EXECUTE">>, Evt), StateName, State) ->
+    {'next_state', StateName, maybe_seen_notice(State, Evt)};
 handle_event(?EVENT(_CallId, <<"CHANNEL_ANSWER">>, Evt)
             ,StateName
             ,State
@@ -365,8 +436,7 @@ handle_event(?EVENT(CallId, <<"RECORD_START">>, Evt)
             ,StateName
             ,#state{announce_on_answer='true', announced='false'}=State
             ) ->
-    {State1, Actions} = maybe_announce_recording(State, CallId, Evt),
-    {'next_state', StateName, State1, Actions};
+    {'next_state', StateName, maybe_announce_recording(State, CallId, Evt)};
 handle_event(?EVENT(CallId, <<"CHANNEL_BRIDGE">>, Evt)
             ,StateName
             ,#state{call_id=CallId}=State
@@ -474,7 +544,10 @@ maybe_hand_over(Newer, <<_/binary>> = ControlQueue, StartedAt, CallId, ListenOn
             gen_statem:cast(Newer, {'recordings', 'undefined', recordings(Call), []}),
             _ = State#state.announced
                 andalso recording_announced(Newer),
-            finish_hand_over(disarm_state(State#state{successor=Newer}))
+            _ = not State#state.announced
+                andalso State#state.notice_timer =/= 'undefined'
+                andalso gen_statem:cast(Newer, 'notice_pending'),
+            finish_hand_over(disarm_state(cancel_notice_timer(State#state{successor=Newer})))
     end;
 maybe_hand_over(_Newer, _ControlQueue, _StartedAt, _CallId, _ListenOn, _State) ->
     'keep_state_and_data'.
@@ -784,9 +857,9 @@ b_endpoint_id(JObj, _ListenOn, AuthorizingId) ->
 handle_channel_answer(#state{call_id=CallId}=State, CallId, _Evt) ->
     lager:debug("'a' leg ~s answered", [CallId]),
     State;
-handle_channel_answer(#state{other_leg=OtherLeg}=State, OtherLeg, _Evt) ->
+handle_channel_answer(#state{other_leg=OtherLeg}=State, OtherLeg, Evt) ->
     lager:debug("'b' leg ~s answered", [OtherLeg]),
-    State;
+    note_callee(State, kz_call_event:authorizing_id(Evt));
 handle_channel_answer(#state{other_leg='undefined'}=State
                      ,CallId
                      ,Evt
@@ -849,16 +922,8 @@ maybe_other_leg_answered(#state{listen_on='b'
         'true' -> handle_channel_bridge(State1, CallId, OtherLeg);
         'false' -> State1
     end;
-maybe_other_leg_answered(#state{listen_on='a'
-                               ,announce_on_answer='true'
-                               ,call=Call
-                               }=State
-                        ,_CallId
-                        ,EndpointId
-                        ) when is_binary(EndpointId) ->
-    State#state{callee_announces=EndpointId =/= kapps_call:authorizing_id(Call)
-                andalso endpoint_announces(EndpointId, Call)
-               };
+maybe_other_leg_answered(#state{listen_on='a', announce_on_answer='true'}=State, _CallId, EndpointId) ->
+    note_callee(State, EndpointId);
 maybe_other_leg_answered(State, _CallId, _EndpointId) ->
     lager:debug("ignoring channel ~s answering for endpoint ~s", [_CallId, _EndpointId]),
     State.
@@ -1015,39 +1080,93 @@ caller_state(CalleeAnnounces) ->
           }.
 
 caller_waits_for_an_announcing_callee_test_() ->
-    {State, Actions} = maybe_announce_recording(caller_state('true'), <<"A">>, record_start(<<"caller">>)),
+    State = maybe_announce_recording(caller_state('true'), <<"A">>, record_start(<<"caller">>)),
+    _ = cancel_notice_timer(State),
     [?_assertNot(State#state.announced)
-    ,?_assertEqual([{{'timeout', 'callee_notice'}, ?CALLEE_NOTICE_WAIT_MS, <<"A">>}], Actions)
+    ,?_assertMatch({_, <<"A">>}, State#state.notice_timer)
     ].
 
-caller_leaves_the_notice_to_the_callee_test_() ->
-    {State, Actions} = maybe_announce_recording(caller_state('true'), <<"B">>, record_start(<<"callee">>)),
-    [?_assert(State#state.announced)
-    ,?_assertEqual([{{'timeout', 'callee_notice'}, 'infinity', 'undefined'}], Actions)
+callee_recording_is_kept_until_the_callee_is_known_test_() ->
+    State = maybe_announce_recording(caller_state('false'), <<"B">>, record_start(<<"callee">>)),
+    [?_assertNot(State#state.announced)
+    ,?_assertEqual([<<"callee">>], State#state.callee_recorded)
+    ,?_assertEqual('undefined', State#state.notice_timer)
     ].
 
-caller_ignores_a_callee_that_does_not_announce_test_() ->
-    {State, Actions} = maybe_announce_recording(caller_state('false'), <<"B">>, record_start(<<"callee">>)),
+callee_announcing_test_() ->
+    S = (caller_state('true'))#state{callee_endpoint= <<"callee">>},
+    [?_assertNot(callee_announcing(S))
+    ,?_assert(callee_announcing(S#state{callee_recorded=[<<"callee">>]}))
+    ,?_assertNot(callee_announcing(S#state{callee_recorded=[<<"other">>]}))
+    ,?_assertNot(callee_announcing(S#state{callee_announces='false', callee_recorded=[<<"callee">>]}))
+    ].
+
+callee_recording_extends_the_wait_test_() ->
+    Waiting = arm_notice_timer((caller_state('true'))#state{callee_endpoint= <<"callee">>}, <<"A">>),
+    {Ref, _} = Waiting#state.notice_timer,
+    State = maybe_announce_recording(Waiting, <<"B">>, record_start(<<"callee">>)),
+    _ = cancel_notice_timer(State),
     [?_assertNot(State#state.announced)
-    ,?_assertEqual([], Actions)
+    ,?_assertMatch({_, <<"A">>}, State#state.notice_timer)
+    ,?_assertNotEqual(Ref, element(1, State#state.notice_timer))
+    ,?_assertEqual('false', erlang:read_timer(Ref))
     ].
 
 caller_ignores_its_own_endpoint_on_another_leg_test_() ->
-    {State, Actions} = maybe_announce_recording(caller_state('true'), <<"C">>, record_start(<<"caller">>)),
+    State = maybe_announce_recording(caller_state('true'), <<"C">>, record_start(<<"caller">>)),
     [?_assertNot(State#state.announced)
-    ,?_assertEqual([], Actions)
+    ,?_assertEqual([], State#state.callee_recorded)
     ].
 
 callee_ignores_the_caller_leg_test_() ->
     Callee = (caller_state('true'))#state{listen_on='b', b_endpoint_id= <<"callee">>},
-    {State, Actions} = maybe_announce_recording(Callee, <<"A">>, record_start(<<"caller">>)),
+    State = maybe_announce_recording(Callee, <<"A">>, record_start(<<"caller">>)),
     [?_assertNot(State#state.announced)
-    ,?_assertEqual([], Actions)
+    ,?_assertEqual('undefined', State#state.notice_timer)
     ].
 
-callee_notice_timeout_after_the_callee_announced_test() ->
-    State = (caller_state('true'))#state{announced='true'},
-    ?assertEqual({'next_state', 'unarmed', State}, callee_notice_timeout(<<"A">>, 'unarmed', State)).
+notice_timeout_after_the_notice_played_test() ->
+    Waiting = arm_notice_timer(caller_state('true'), <<"A">>),
+    {Ref, _} = Waiting#state.notice_timer,
+    _ = erlang:cancel_timer(Ref),
+    {'next_state', 'unarmed', State} = callee_notice_timeout(Ref, 'unarmed', Waiting#state{announced='true'}),
+    ?assertEqual('undefined', State#state.notice_timer).
+
+stale_notice_timeout_test() ->
+    State = caller_state('true'),
+    ?assertEqual({'next_state', 'armed', State}, callee_notice_timeout(make_ref(), 'armed', State)).
+
+executed(Announced) ->
+    kz_json:from_list([{<<"Call-ID">>, <<"A">>}
+                      ,{<<"Custom-Channel-Vars">>, kz_json:from_list([{<<"Recording-Announced">>, Announced}])}
+                      ]).
+
+notice_seen_on_the_leg_test_() ->
+    Waiting = arm_notice_timer(caller_state('true'), <<"A">>),
+    {Ref, _} = Waiting#state.notice_timer,
+    Seen = maybe_seen_notice(Waiting, executed(<<"true">>)),
+    NotSeen = maybe_seen_notice(Waiting, executed(<<"false">>)),
+    _ = cancel_notice_timer(NotSeen),
+    [?_assert(Seen#state.announced)
+    ,?_assertEqual('undefined', Seen#state.notice_timer)
+    ,?_assertEqual('false', erlang:read_timer(Ref))
+    ,?_assertNot(NotSeen#state.announced)
+    ].
+
+recording_announced_cancels_the_wait_test() ->
+    Waiting = arm_notice_timer(caller_state('true'), <<"A">>),
+    {'next_state', 'unarmed', State} = handle_event('recording_announced', 'unarmed', Waiting),
+    ?assert(State#state.announced),
+    ?assertEqual('undefined', State#state.notice_timer).
+
+successor_takes_over_a_pending_notice_test_() ->
+    {'next_state', 'unarmed', Pending} = handle_event('notice_pending', 'unarmed', caller_state('true')),
+    _ = cancel_notice_timer(Pending),
+    Announced = (caller_state('true'))#state{announced='true'},
+    {'next_state', 'unarmed', Done} = handle_event('notice_pending', 'unarmed', Announced),
+    [?_assertMatch({_, <<"A">>}, Pending#state.notice_timer)
+    ,?_assertEqual('undefined', Done#state.notice_timer)
+    ].
 
 announce_legs_test_() ->
     S = caller_state('false'),
