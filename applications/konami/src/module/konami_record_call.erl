@@ -17,6 +17,7 @@
 
 -export([handle/2
         ,announce_start/1
+        ,is_announced/1
         ,number_builder/1
         ]).
 
@@ -30,6 +31,9 @@
 %% Each on-demand press is a channel variable of its own (Record-On-Demand-<ms> = start | stop), so
 %% the leg's CDR lists every press and none has to be read back to append another.
 -define(ON_DEMAND_PREFIX, <<"Record-On-Demand-">>).
+%% Set on each leg once the call's notice is played (or skipped by the account's choice). It stays on a
+%% leg through a transfer, so the statem the transfer starts, on any node, sees it on its call.
+-define(ANNOUNCED_CCV, <<"Recording-Announced">>).
 
 -spec handle(kz_json:object(), kapps_call:call()) ->
           {'continue', kapps_call:call()}.
@@ -231,8 +235,17 @@ track(Call, Recorders) ->
 announce_start(Call) ->
     FSMs = lists:usort(lists:flatmap(fun konami_event_listener:fsms_for_callid/1, legs(Call))),
     lists:foreach(fun konami_code_statem:recording_announced/1, FSMs),
-    konami_event_listener:mark_announced(kapps_call:call_id_direct(Call)),
+    konami_event_listener:mark_announced(legs(Call)),
+    lists:foreach(fun(Leg) -> mark_leg_announced(Leg, Call) end, legs(Call)),
     announce(<<"recording-start">>, Call).
+
+-spec mark_leg_announced(kz_term:ne_binary(), kapps_call:call()) -> 'ok'.
+mark_leg_announced(Leg, Call) ->
+    kapps_call_command:set(kz_json:from_list([{?ANNOUNCED_CCV, <<"true">>}]), 'undefined', kapps_call:set_call_id(Leg, Call)).
+
+-spec is_announced(kapps_call:call()) -> boolean().
+is_announced(Call) ->
+    kz_term:is_true(kapps_call:custom_channel_var(?ANNOUNCED_CCV, Call)).
 
 %% `Leg: "Both"' reaches both parties in one command when ecallmgr's
 %% `is_bridged/1' is true at the moment the command runs (the common

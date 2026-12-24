@@ -29,3 +29,23 @@ skip_notice_test_() ->
     ,?_assertNot(konami_record_call:skip_notice(<<"inbound_only">>, 'true'))
     ,?_assertNot(konami_record_call:skip_notice(<<"unknown">>, 'false'))
     ].
+
+is_announced_test_() ->
+    Call = kapps_call:new(),
+    [?_assertNot(konami_record_call:is_announced(Call))
+    ,?_assert(konami_record_call:is_announced(kapps_call:set_custom_channel_vars([{<<"Recording-Announced">>, <<"true">>}], Call)))
+    ].
+
+claim_announcement_test_() ->
+    {'setup'
+    ,fun() -> ets:new('konami_announced', ['named_table', 'public', 'set']) end
+    ,fun ets:delete/1
+    ,fun(_) ->
+             [?_assert(konami_event_listener:claim_announcement([<<"A">>, <<"B">>, 'undefined']))
+             ,?_assertNot(konami_event_listener:claim_announcement([<<"B">>, <<"C">>]))
+             ,?_assert(konami_event_listener:claim_announcement([<<"C">>]))
+             ,?_assertEqual('ok', konami_event_listener:mark_announced([<<"D">>, 'undefined']))
+             ,?_assertNot(konami_event_listener:claim_announcement([<<"D">>]))
+             ]
+     end
+    }.

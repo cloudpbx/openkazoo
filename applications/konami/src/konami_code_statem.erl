@@ -61,9 +61,13 @@
 
                ,announce_on_answer = 'false' :: boolean()
                ,announced = 'false' :: boolean()
+               ,callee_announces = 'false' :: boolean()
                }).
 -type recording_ref() :: {kz_term:ne_binary(), pid()}.
 -type state() :: #state{}.
+
+%% How long a caller's phone waits for the callee's phone to start recording, and so announce it.
+-define(CALLEE_NOTICE_WAIT_MS, 3 * ?MILLISECONDS_IN_SECOND).
 
 -define(WSD_ID, ?WSD_ENABLED
         andalso {'file', get('callid')}
@@ -162,21 +166,63 @@ init({Call, JObj}) ->
 %% A phone that can't play the recording notice itself (a deskphone) has `announce_on_answer` in its
 %% metaflows: the first recording on its own leg is announced to both people, once per call. Whoever
 %% announces (this statem, another phone's on the call, or a start konami runs) tells the call's
-%% statems first.
--spec maybe_announce_recording(state(), kz_term:ne_binary(), kz_json:object()) -> state().
-maybe_announce_recording(#state{call=Call}=State, CallId, Evt) ->
-    case is_own_leg(State, CallId, kz_call_event:authorizing_id(Evt)) of
-        'false' ->
-            lager:debug("recording started on ~s, not this phone's leg", [CallId]),
-            State;
-        'true' ->
-            _ = konami_event_listener:claim_announcement(State#state.call_id)
-                andalso announce_own_recording(Call, CallId),
-            State#state{announced='true'}
+%% statems first, and marks the call's legs, which a transfer carries to the next phone.
+%%
+%% The two phones of a call between colleagues can be watched from different nodes, which can't see
+%% each other's claims, so the caller's phone leaves the notice to a callee's phone that announces.
+-spec maybe_announce_recording(state(), kz_term:ne_binary(), kz_json:object()) ->
+          {state(), [gen_statem:action()]}.
+maybe_announce_recording(State, CallId, Evt) ->
+    AuthorizingId = kz_call_event:authorizing_id(Evt),
+    case is_own_leg(State, CallId, AuthorizingId) of
+        'false' -> other_leg_recording(State, CallId, AuthorizingId);
+        'true' when State#state.listen_on =:= 'a'
+                    andalso State#state.callee_announces ->
+            lager:debug("recording started on this phone's leg ~s, waiting for the callee's phone to announce it", [CallId]),
+            {State, [{{'timeout', 'callee_notice'}, ?CALLEE_NOTICE_WAIT_MS, CallId}]};
+        'true' -> {announce_own_recording(State, CallId), []}
     end.
 
--spec announce_own_recording(kapps_call:call(), kz_term:ne_binary()) -> 'ok'.
-announce_own_recording(Call, CallId) ->
+-spec other_leg_recording(state(), kz_term:ne_binary(), kz_term:api_binary()) ->
+          {state(), [gen_statem:action()]}.
+other_leg_recording(#state{listen_on='a', callee_announces='true', call=Call}=State, CallId, AuthorizingId)
+  when is_binary(AuthorizingId) ->
+    case AuthorizingId =:= kapps_call:authorizing_id(Call) of
+        'true' -> {State, []};
+        'false' ->
+            lager:debug("recording started on the callee's leg ~s, its phone announces it", [CallId]),
+            {State#state{announced='true'}, [{{'timeout', 'callee_notice'}, 'infinity', 'undefined'}]}
+    end;
+other_leg_recording(State, CallId, _AuthorizingId) ->
+    lager:debug("recording started on ~s, not this phone's leg", [CallId]),
+    {State, []}.
+
+-spec callee_notice_timeout(kz_term:ne_binary(), atom(), state()) -> gen_statem:event_handler_result(atom()).
+callee_notice_timeout(_CallId, StateName, #state{announced='true'}=State) ->
+    {'next_state', StateName, State};
+callee_notice_timeout(CallId, StateName, State) ->
+    lager:debug("the callee's phone didn't start recording, so this phone announces it"),
+    {'next_state', StateName, announce_own_recording(State, CallId)}.
+
+-spec announce_own_recording(state(), kz_term:ne_binary()) -> state().
+announce_own_recording(#state{call=Call}=State, CallId) ->
+    Legs = announce_legs(State, CallId),
+    case konami_record_call:is_announced(Call) of
+        'true' ->
+            lager:debug("recording started on this phone's leg ~s, the call's notice already played", [CallId]),
+            konami_event_listener:mark_announced(Legs);
+        'false' ->
+            _ = konami_event_listener:claim_announcement(Legs)
+                andalso announce_recording(Call, CallId)
+    end,
+    State#state{announced='true'}.
+
+-spec announce_legs(state(), kz_term:ne_binary()) -> kz_term:api_binaries().
+announce_legs(#state{call_id=CallId, other_leg=OtherLeg}, Leg) ->
+    [CallId, OtherLeg, Leg].
+
+-spec announce_recording(kapps_call:call(), kz_term:ne_binary()) -> 'ok'.
+announce_recording(Call, CallId) ->
     lager:debug("recording started on this phone's leg ~s, announcing it", [CallId]),
     konami_record_call:announce_start(Call).
 
@@ -243,6 +289,8 @@ unarmed('cast', {'dtmf', _CallId, _DTMF}, #state{call_id=_Id
     {'next_state', 'unarmed', State};
 unarmed('cast', Evt, State) ->
     handle_event(Evt, ?FUNCTION_NAME, State);
+unarmed({'timeout', 'callee_notice'}, CallId, State) ->
+    callee_notice_timeout(CallId, ?FUNCTION_NAME, State);
 unarmed('info', _, State) ->
     {'next_state', ?FUNCTION_NAME, State}.
 
@@ -257,6 +305,8 @@ armed('cast', {'dtmf', CallId, DTMF}, #state{other_leg=CallId
     {'next_state', 'armed', add_bleg_dtmf(State, DTMF)};
 armed('cast', Evt, State) ->
     handle_event(Evt, ?FUNCTION_NAME, State);
+armed({'timeout', 'callee_notice'}, CallId, State) ->
+    callee_notice_timeout(CallId, ?FUNCTION_NAME, State);
 armed('info', {'timeout', Ref, 'digit_timeout'}, #state{a_digit_timeout_ref = Ref
                                                        ,call_id=_CallId
                                                        }=State) ->
@@ -315,7 +365,8 @@ handle_event(?EVENT(CallId, <<"RECORD_START">>, Evt)
             ,StateName
             ,#state{announce_on_answer='true', announced='false'}=State
             ) ->
-    {'next_state', StateName, maybe_announce_recording(State, CallId, Evt)};
+    {State1, Actions} = maybe_announce_recording(State, CallId, Evt),
+    {'next_state', StateName, State1, Actions};
 handle_event(?EVENT(CallId, <<"CHANNEL_BRIDGE">>, Evt)
             ,StateName
             ,#state{call_id=CallId}=State
@@ -798,9 +849,27 @@ maybe_other_leg_answered(#state{listen_on='b'
         'true' -> handle_channel_bridge(State1, CallId, OtherLeg);
         'false' -> State1
     end;
+maybe_other_leg_answered(#state{listen_on='a'
+                               ,announce_on_answer='true'
+                               ,call=Call
+                               }=State
+                        ,_CallId
+                        ,EndpointId
+                        ) when is_binary(EndpointId) ->
+    State#state{callee_announces=EndpointId =/= kapps_call:authorizing_id(Call)
+                andalso endpoint_announces(EndpointId, Call)
+               };
 maybe_other_leg_answered(State, _CallId, _EndpointId) ->
     lager:debug("ignoring channel ~s answering for endpoint ~s", [_CallId, _EndpointId]),
     State.
+
+-spec endpoint_announces(kz_term:ne_binary(), kapps_call:call()) -> boolean().
+endpoint_announces(EndpointId, Call) ->
+    case kz_endpoint:get(EndpointId, Call) of
+        {'ok', Endpoint} ->
+            kzd_metaflows:announce_on_answer(kz_json:get_json_value(<<"metaflows">>, Endpoint, kz_json:new()));
+        {'error', _R} -> 'false'
+    end.
 
 -spec handle_channel_bridge(state(), kz_term:ne_binary(), kz_term:ne_binary()) -> state().
 handle_channel_bridge(#state{call_id=CallId
@@ -929,5 +998,60 @@ is_own_leg_test_() ->
             ],
     [?_assertEqual(Expected, is_own_leg(State, Leg, AuthorizingId))
      || {Expected, State, Leg, AuthorizingId} <- Cases
+    ].
+
+record_start(AuthorizingId) ->
+    kz_json:from_list([{<<"Custom-Channel-Vars">>, kz_json:from_list([{<<"Authorizing-ID">>, AuthorizingId}])}]).
+
+caller_state(CalleeAnnounces) ->
+    #state{binding_digit= <<"*">>
+          ,digit_timeout=1
+          ,listen_on='a'
+          ,call_id= <<"A">>
+          ,other_leg= <<"B">>
+          ,call=kapps_call:set_authorizing_id(<<"caller">>, kapps_call:new())
+          ,announce_on_answer='true'
+          ,callee_announces=CalleeAnnounces
+          }.
+
+caller_waits_for_an_announcing_callee_test_() ->
+    {State, Actions} = maybe_announce_recording(caller_state('true'), <<"A">>, record_start(<<"caller">>)),
+    [?_assertNot(State#state.announced)
+    ,?_assertEqual([{{'timeout', 'callee_notice'}, ?CALLEE_NOTICE_WAIT_MS, <<"A">>}], Actions)
+    ].
+
+caller_leaves_the_notice_to_the_callee_test_() ->
+    {State, Actions} = maybe_announce_recording(caller_state('true'), <<"B">>, record_start(<<"callee">>)),
+    [?_assert(State#state.announced)
+    ,?_assertEqual([{{'timeout', 'callee_notice'}, 'infinity', 'undefined'}], Actions)
+    ].
+
+caller_ignores_a_callee_that_does_not_announce_test_() ->
+    {State, Actions} = maybe_announce_recording(caller_state('false'), <<"B">>, record_start(<<"callee">>)),
+    [?_assertNot(State#state.announced)
+    ,?_assertEqual([], Actions)
+    ].
+
+caller_ignores_its_own_endpoint_on_another_leg_test_() ->
+    {State, Actions} = maybe_announce_recording(caller_state('true'), <<"C">>, record_start(<<"caller">>)),
+    [?_assertNot(State#state.announced)
+    ,?_assertEqual([], Actions)
+    ].
+
+callee_ignores_the_caller_leg_test_() ->
+    Callee = (caller_state('true'))#state{listen_on='b', b_endpoint_id= <<"callee">>},
+    {State, Actions} = maybe_announce_recording(Callee, <<"A">>, record_start(<<"caller">>)),
+    [?_assertNot(State#state.announced)
+    ,?_assertEqual([], Actions)
+    ].
+
+callee_notice_timeout_after_the_callee_announced_test() ->
+    State = (caller_state('true'))#state{announced='true'},
+    ?assertEqual({'next_state', 'unarmed', State}, callee_notice_timeout(<<"A">>, 'unarmed', State)).
+
+announce_legs_test_() ->
+    S = caller_state('false'),
+    [?_assertEqual([<<"A">>, <<"B">>, <<"B">>], announce_legs(S, <<"B">>))
+    ,?_assertEqual([<<"A">>, 'undefined', <<"A">>], announce_legs(S#state{other_leg='undefined'}, <<"A">>))
     ].
 -endif.

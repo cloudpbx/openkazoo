@@ -84,8 +84,10 @@
 
 %% The recordings running on each leg konami tracks, whoever started them: see ?CALL_RECORDINGS_KEY.
 -define(RECORDINGS, 'konami_recordings').
-%% The calls whose recording notice has played, so statems seeing recordings start at once announce it once.
+%% The legs whose recording notice has played, so statems seeing recordings start at once announce it once.
 -define(ANNOUNCED, 'konami_announced').
+%% A leg can outlive the statems that bound it (a transfer), so its row is kept a while for the next one.
+-define(ANNOUNCED_TTL_S, 4 * ?SECONDS_IN_HOUR).
 
 -define(DYN_BINDINGS(CallId), 'call', [{'restrict_to', ?TRACKED_CALL_EVENTS}
                                       ,{'callid', CallId}
@@ -267,14 +269,20 @@ track_recording(_Event, _CallId, _Path) -> 'ok'.
 recordings_on(CallIds) ->
     lists:append([ets:lookup(?RECORDINGS, CallId) || CallId <- CallIds, is_binary(CallId)]).
 
--spec claim_announcement(kz_term:ne_binary()) -> boolean().
-claim_announcement(CallId) ->
-    ets:insert_new(?ANNOUNCED, {CallId}).
+%% Claims the notice for every leg of the call at once: false if any of them already has it.
+-spec claim_announcement(kz_term:api_binaries()) -> boolean().
+claim_announcement(CallIds) ->
+    ets:insert_new(?ANNOUNCED, announced_rows(CallIds)).
 
--spec mark_announced(kz_term:ne_binary()) -> 'ok'.
-mark_announced(CallId) ->
-    'true' = ets:insert(?ANNOUNCED, {CallId}),
+-spec mark_announced(kz_term:api_binaries()) -> 'ok'.
+mark_announced(CallIds) ->
+    'true' = ets:insert(?ANNOUNCED, announced_rows(CallIds)),
     'ok'.
+
+-spec announced_rows(kz_term:api_binaries()) -> [{kz_term:ne_binary(), integer()}].
+announced_rows(CallIds) ->
+    Now = erlang:monotonic_time('second'),
+    [{CallId, Now} || CallId <- lists:usort(CallIds), is_binary(CallId)].
 
 -spec handle_originate_event(kz_json:object(), kz_term:proplist()) -> any().
 handle_originate_event(JObj, _Props) ->
@@ -460,7 +468,8 @@ code_change(_OldVsn, State, _Extra) ->
 cleanup_bindings(Srv) ->
     kz_util:put_callid(?MODULE),
     cleanup_bindings(Srv, gen_listener:bindings(Srv)),
-    prune_recordings().
+    prune_recordings(),
+    prune_announced().
 
 -spec cleanup_bindings(kz_types:server_ref(), gen_listener:bindings()) -> 'ok'.
 cleanup_bindings(_Srv, []) -> 'ok';
@@ -478,6 +487,12 @@ prune_recordings() ->
                                  ,pids_for_callid(CallId) =:= []
                   ]
                  ).
+
+-spec prune_announced() -> 'ok'.
+prune_announced() ->
+    Before = erlang:monotonic_time('second') - ?ANNOUNCED_TTL_S,
+    _ = ets:select_delete(?ANNOUNCED, [{{'_', '$1'}, [{'<', '$1', Before}], ['true']}]),
+    'ok'.
 
 -spec maybe_remove_binding(kz_types:server_ref(), atom(), kz_term:proplist(), kz_term:api_binary()) -> 'ok'.
 maybe_remove_binding(_Srv, _Binding, _Props, 'undefined') -> 'ok';
