@@ -232,7 +232,8 @@ announce_start(Call) ->
     announce(<<"recording-start">>, Call).
 
 %% With "announce":false the caller plays its own notice. The start still counts as announced, so
-%% a phone that announces its own recordings doesn't play one either.
+%% a phone that announces its own recordings doesn't play one either. The mark stays if the caller's
+%% notice then fails: that caller stops the recording, so no unannounced recording is left.
 -spec maybe_announce_start(boolean(), kapps_call:call()) -> 'ok'.
 maybe_announce_start('true', Call) -> announce_start(Call);
 maybe_announce_start('false', Call) ->

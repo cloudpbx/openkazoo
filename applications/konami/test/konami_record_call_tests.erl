@@ -49,6 +49,21 @@ record_call_test_() ->
                ?assertEqual([<<"recording-start">>], played())
        end
       }
+      %% crossbar passes the request's data through without checking the schema's boolean type.
+     ,{"a start with announce \"false\" as a string starts and plays nothing"
+      ,fun() ->
+               handle([{<<"action">>, <<"start">>}, {<<"announce">>, <<"false">>}], call()),
+               ?assertEqual(1, meck:num_calls('kapps_call', 'start_recording', '_')),
+               ?assertEqual(1, meck:num_calls('konami_event_listener', 'mark_announced', '_')),
+               ?assertEqual([], played())
+       end
+      }
+     ,{"a start with announce 0 plays the start notice, since only false turns it off"
+      ,fun() ->
+               handle([{<<"action">>, <<"start">>}, {<<"announce">>, 0}], call()),
+               ?assertEqual([<<"recording-start">>], played())
+       end
+      }
      ,{"a start without the key plays the start notice, as before"
       ,fun() ->
                handle([{<<"action">>, <<"start">>}], call()),
